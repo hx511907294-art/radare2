@@ -3134,6 +3134,118 @@ static int op_rm_ext(int bits, ut8 *data, const Operand *rm, int ext, ut16 opcod
 	return l + n;
 }
 
+static int oppshift(RArchSession *a, ut8 *data, const Opcode *op) {
+	if (op->operands_count != 2) {
+		return -1;
+	}
+	const Operand *dst = &op->operands[0];
+	const Operand *src = &op->operands[1];
+	if ((dst->type & OT_MEMORY) || dst->reg == X86R_UNDEFINED) {
+		return -1;
+	}
+	const bool xmm = (dst->type & OT_REGTYPE) == (OT_XMMREG & ~OT_REGALL);
+	if (!xmm && (dst->type & OT_REGTYPE) != (OT_MMXREG & ~OT_REGALL)) {
+		return -1;
+	}
+	ut8 opimm = 0x71;
+	ut8 opreg = 0;
+	int ext = -1;
+	const char *suffix = op->mnemonic + 2;
+	if (!strcmp (suffix, "llw")) {
+		ext = 6; opreg = 0xf1;
+	} else if (!strcmp (suffix, "lld")) {
+		opimm = 0x72; ext = 6; opreg = 0xf2;
+	} else if (!strcmp (suffix, "llq")) {
+		opimm = 0x73; ext = 6; opreg = 0xf3;
+	} else if (!strcmp (suffix, "rlw")) {
+		ext = 2; opreg = 0xd1;
+	} else if (!strcmp (suffix, "rld")) {
+		opimm = 0x72; ext = 2; opreg = 0xd2;
+	} else if (!strcmp (suffix, "rlq")) {
+		opimm = 0x73; ext = 2; opreg = 0xd3;
+	} else if (!strcmp (suffix, "raw")) {
+		ext = 4; opreg = 0xe1;
+	} else if (!strcmp (suffix, "rad")) {
+		opimm = 0x72; ext = 4; opreg = 0xe2;
+	} else if (!strcmp (suffix, "lldq")) {
+		opimm = 0x73; ext = 7;
+	} else if (!strcmp (suffix, "rldq")) {
+		opimm = 0x73; ext = 3;
+	}
+	if (ext == -1) {
+		return -1;
+	}
+	const int bits = a->config->bits;
+	const bool high_dst = dst->reg >= 8;
+	ut8 modrm[16];
+	ut8 rex = high_dst? 4: 0;
+	int n = 1;
+	int l = 0;
+	if (src->type & OT_CONSTANT) {
+		// the pslldq/psrldq byte shifts only exist for xmm registers
+		if (src->immediate > UT8_MAX || (src->sign < 0 && src->immediate) || (!opreg && !xmm)) {
+			return -1;
+		}
+		rex = high_dst? 1: 0;
+		opreg = opimm;
+		modrm[0] = 0xc0 | (ext << 3) | (dst->reg & 7);
+		modrm[1] = (ut8)src->immediate;
+		n = 2;
+	} else if (!opreg) {
+		return -1;
+	} else if (src->type & OT_MEMORY) {
+		const ut32 size = src->dest_size & ALL_SIZE;
+		if (bits == 16 || (size && size != (xmm? OT_OWORD: OT_QWORD))) {
+			return -1;
+		}
+		const bool absolute = src->regs[0] == X86R_UNDEFINED && src->regs[1] == X86R_UNDEFINED;
+		if (bits == 32 && absolute) {
+			// [disp32] without a SIB byte, which 64-bit mode reads as rip-relative
+			st32 disp;
+			if (!get_disp32 (src, &disp)) {
+				return -1;
+			}
+			modrm[0] = ((dst->reg & 7) << 3) | 5;
+			r_write_le32 (modrm + 1, (ut32)disp);
+			n = 5;
+		} else {
+			if (!absolute && (!(src->reg_size & (bits == 64? (OT_DWORD | OT_QWORD): OT_DWORD))
+					|| (bits == 32 && src->regs[0] == X86R_RIP))) {
+				return -1;
+			}
+			n = encode_mem (modrm, dst->reg & 7, src, &rex);
+			if (n < 0) {
+				return -1;
+			}
+			if (!absolute && bits == 64 && (src->reg_size & OT_DWORD)) {
+				data[l++] = 0x67;
+			}
+		}
+	} else {
+		if ((src->type & OT_REGTYPE) != (dst->type & OT_REGTYPE) || src->reg == X86R_UNDEFINED) {
+			return -1;
+		}
+		if (src->reg >= 8) {
+			rex |= 1;
+		}
+		modrm[0] = 0xc0 | ((dst->reg & 7) << 3) | (src->reg & 7);
+	}
+	if (rex && bits != 64) {
+		return -1;
+	}
+	if (xmm) {
+		data[l++] = 0x66;
+	}
+	if (rex) {
+		data[l++] = 0x40 | rex;
+	}
+	data[l++] = 0x0f;
+	data[l++] = opreg;
+	memcpy (data + l, modrm, n);
+	l += n;
+	return l;
+}
+
 static int opprefetch(RArchSession *a, ut8 *data, const Opcode *op) {
 	const Operand *src = &op->operands[0];
 	if (op->operands_count != 1 || !(src->type & OT_MEMORY)
@@ -3437,6 +3549,14 @@ static int opmov_to_seg(const Opcode *op, ut8 *data) {
 	return l + n + 1;
 }
 
+static bool mov_immediate_fits(ut32 size, const Operand *src) {
+	switch (size) {
+	case OT_BYTE: return src->immediate <= (src->sign < 0? -ST8_MIN: UT8_MAX);
+	case OT_WORD: return src->immediate <= (src->sign < 0? -ST16_MIN: UT16_MAX);
+	default: return true;
+	}
+}
+
 static int opmov(RArchSession *a, ut8 *data, const Opcode *op) {
 	int l = 0;
 	st64 offset = 0;
@@ -3461,15 +3581,20 @@ static int opmov(RArchSession *a, ut8 *data, const Opcode *op) {
 		if (immediate_out_of_range (bits, op->operands[1].immediate)) {
 			return -1;
 		}
-		immediate = op->operands[1].immediate * op->operands[1].sign;
+		const Operand *src = &op->operands[1];
+		immediate = src->immediate * src->sign;
 		if (op->operands[0].type & OT_GPREG && !(op->operands[0].type & OT_MEMORY)) {
+			const ut32 size = op->operands[0].type & ALL_SIZE;
+			if (!mov_immediate_fits (size, src)) {
+				return -1;
+			}
 			if ((op->operands[0].type & OT_DWORD)
 					&& immediate > UT32_MAX
 					&& immediate < 0xffffffff80000000ULL /* -0x80000000 */) {
 				return -1;
 			}
 			bool imm32in64 = false;
-			if (opsize_prefix (bits, op->operands[0].type & ALL_SIZE)) {
+			if (opsize_prefix (bits, size)) {
 				data[l++] = 0x66;
 			}
 			if (bits == 64 && (op->operands[0].type & OT_QWORD)) {
@@ -3517,9 +3642,9 @@ static int opmov(RArchSession *a, ut8 *data, const Opcode *op) {
 			if (bits == 64 || (bits == 32 && (use_op_reg_mem (bits, dst) || dst->regs[0] == X86R_UNDEFINED))) {
 				// c6 /0 ib, c7 /0 iw/id; a qword takes a sign-extended imm32
 				const ut32 size = dst->dest_size? (dst->dest_size & ALL_SIZE): (dst->type & ALL_SIZE);
-				// byte, word and dword immediates are truncated, like the old memory path
 				const st64 imm = (st64)immediate;
-				if (op->operands_count != 2 || (size == OT_DWORD && (imm < -(st64)UT32_MAX || imm > UT32_MAX))
+				if (op->operands_count != 2 || !mov_immediate_fits (size, src)
+						|| (size == OT_DWORD && (imm < -(st64)UT32_MAX || imm > UT32_MAX))
 						|| (size == OT_QWORD && (imm < ST32_MIN || imm > ST32_MAX))) {
 					return -1;
 				}
@@ -3538,15 +3663,14 @@ static int opmov(RArchSession *a, ut8 *data, const Opcode *op) {
 				}
 				return l;
 			}
-			if (!op->operands[0].explicit_size) {
-				if (op->operands[0].type & OT_GPREG) {
-					((Opcode *)op)->operands[0].dest_size = op->operands[0].reg_size;
-				} else {
-					return -1;
-				}
+			if (!dst->explicit_size && !(dst->type & OT_GPREG)) {
+				return -1;
 			}
-
-			int dest_bits = 8 * ((op->operands[0].dest_size & ALL_SIZE) >> OPSIZE_SHIFT);
+			const ut32 size = (dst->explicit_size? dst->dest_size: dst->reg_size) & ALL_SIZE;
+			if (!mov_immediate_fits (size, src)) {
+				return -1;
+			}
+			int dest_bits = 8 * (size >> OPSIZE_SHIFT);
 			int reg_bits = 8 * ((op->operands[0].reg_size & ALL_SIZE) >> OPSIZE_SHIFT);
 			int offset = op->operands[0].offset * op->operands[0].offset_sign;
 
@@ -4265,18 +4389,24 @@ static int opout(RArchSession *a, ut8 *data, const Opcode *op) {
 }
 
 static int oploop(RArchSession *a, ut8 *data, const Opcode *op) {
-	is_valid_registers (op);
-	int l = 0;
-	if (!strcmp (op->mnemonic, "loope") || !strcmp (op->mnemonic, "loopz")) {
-		data[l++] = 0xe1;
-	} else if (!strcmp (op->mnemonic, "loopne") || !strcmp (op->mnemonic, "loopnz")) {
-		data[l++] = 0xe0;
-	} else {
-		data[l++] = 0xe2;
+	const Operand *operand = &op->operands[0];
+	if (op->operands_count != 1 || operand->type != OT_CONSTANT) {
+		return -1;
 	}
-	st8 delta = op->operands[0].immediate - op->addr - 2;
-	data[l++] = (ut8)delta;
-	return l;
+	const ut64 target = operand->immediate * operand->sign;
+	const ut64 delta = target - (op->addr + op->prefix_size + 2);
+	if (delta > ST8_MAX && delta < (ut64)ST8_MIN) {
+		return -1;
+	}
+	if (!strcmp (op->mnemonic, "loope") || !strcmp (op->mnemonic, "loopz")) {
+		data[0] = 0xe1;
+	} else if (!strcmp (op->mnemonic, "loopne") || !strcmp (op->mnemonic, "loopnz")) {
+		data[0] = 0xe0;
+	} else {
+		data[0] = 0xe2;
+	}
+	data[1] = (ut8)delta;
+	return 2;
 }
 
 static int opret(RArchSession *a, ut8 *data, const Opcode *op) {
@@ -4321,7 +4451,7 @@ static int opstrq(RArchSession *a, ut8 *data, const Opcode *op) {
 	}
 	size_t i;
 	for (i = 0; i < R_ARRAY_SIZE (ops); i++) {
-		if (!r_str_casecmp (op->mnemonic, ops[i].mnemonic)) {
+		if (!strcmp (op->mnemonic, ops[i].mnemonic)) {
 			data[0] = 0x48;
 			data[1] = ops[i].opcode;
 			return 2;
@@ -6839,6 +6969,16 @@ static const LookupTable oplookup[] = {
 	{ "prefetcht0", 0, &opprefetch, 0},
 	{ "prefetcht1", 0, &opprefetch, 0},
 	{ "prefetcht2", 0, &opprefetch, 0},
+	{ "pslld", 0, &oppshift, 0},
+	{ "pslldq", 0, &oppshift, 0},
+	{ "psllq", 0, &oppshift, 0},
+	{ "psllw", 0, &oppshift, 0},
+	{ "psrad", 0, &oppshift, 0},
+	{ "psraw", 0, &oppshift, 0},
+	{ "psrld", 0, &oppshift, 0},
+	{ "psrldq", 0, &oppshift, 0},
+	{ "psrlq", 0, &oppshift, 0},
+	{ "psrlw", 0, &oppshift, 0},
 	{ "push", 0, &oppush, 0},
 	{ "pusha", 1, NULL, 0x60, 1},
 	{ "pushad", 1, NULL, 0x60, 1},
@@ -7594,6 +7734,10 @@ static int parseOpcode(RArchSession *a, const char *op, Opcode *out) {
 	}
 	const char *args = strchr (op, ' ');
 	out->mnemonic = args? r_str_ndup (op, args - op): strdup (op);
+	if (!out->mnemonic) {
+		return -1;
+	}
+	r_str_case (out->mnemonic, false);
 	out->operands[0].type = out->operands[1].type = out->operands[2].type = 0;
 	out->operands[0].extended = out->operands[1].extended = out->operands[2].extended = false;
 	out->operands[0].rex_prefixed = out->operands[1].rex_prefixed = out->operands[2].rex_prefixed = false;
@@ -7649,7 +7793,7 @@ static bool is_lockable(const Opcode *op) {
 	}
 	int i;
 	for (i = 0; lockable[i]; i++) {
-		if (!r_str_casecmp (op->mnemonic, lockable[i])) {
+		if (!strcmp (op->mnemonic, lockable[i])) {
 			return true;
 		}
 	}
@@ -7686,7 +7830,7 @@ static int oprep(RArchSession *a, ut8 *data, const Opcode *op) {
 	}
 
 	for (lt_ptr = oplookup; strcmp (lt_ptr->mnemonic, "null"); lt_ptr++) {
-		if (!r_str_casecmp (instr.mnemonic, lt_ptr->mnemonic)) {
+		if (!strcmp (instr.mnemonic, lt_ptr->mnemonic)) {
 			if (lt_ptr->opcode > 0) {
 				if (lt_ptr->only_x32 && a->config->bits == 64) {
 					free (instr.mnemonic);
@@ -7802,7 +7946,7 @@ R_API int x86nz_assemble(RArchSession *a, RAnalOp *ao, const char *str) {
 	}
 	const bool with_segment = seg && !is_default_segment (&instr, seg);
 	for (lt_ptr = oplookup; strcmp (lt_ptr->mnemonic, "null"); lt_ptr++) {
-		if (!r_str_casecmp (instr.mnemonic, lt_ptr->mnemonic)) {
+		if (!strcmp (instr.mnemonic, lt_ptr->mnemonic)) {
 			if (instr.has_lock && !is_lockable (&instr)) {
 				break;
 			}
