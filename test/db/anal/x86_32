@@ -3655,7 +3655,6 @@ EXPECT=<<EOF
 |           0x08048056      xor eax, eax
 |           0x08048058      inc eax
 |           ;-- syscall.exit:
-|           ;-- syscall.exit.0:
 \           0x08048059      int 0x80
 EOF
 RUN
@@ -4215,5 +4214,47 @@ esil: 0x5,ebx,=
 esil: 0x5,esi,=
 esil: 16,eip,4,esp,-=,esp,=[4],eip,=
 esil: 0x5,ebx,=
+EOF
+RUN
+
+NAME=A callee returning with ret 8 restores the caller argument offset
+FILE=hex://6a026a01e8050000008b442404c3c20800
+ARGS=-a x86 -b 32
+CMDS=<<EOF
+af @ 14
+af
+afva
+afvs
+EOF
+EXPECT=<<EOF
+arg int32_t arg_4h @ esp+0xc
+EOF
+RUN
+
+NAME=Far call and retf 8 restore CS and discard only the two arguments
+FILE=hex://6a026a019a1000000000008b442404c3ca0800
+ARGS=-a x86 -b 32
+CMDS=<<EOF
+af @ 16
+af
+afva
+afvs
+aei
+aeim 0x1000 0x1000
+ar esp=0x1800
+ar cs=0x23
+3aes
+ar esp
+aes
+ar eip
+ar cs
+ar esp
+EOF
+EXPECT=<<EOF
+arg int32_t arg_4h @ esp+0xc
+0x000017f0
+0x0000000b
+0x00000023
+0x00001800
 EOF
 RUN

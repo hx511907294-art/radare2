@@ -2209,10 +2209,6 @@ R_API const char *r_core_anal_optype_colorfor(RCore *core, ut64 addr, ut8 ch, bo
 	if (! (core->print->flags & R_PRINT_FLAGS_COLOR)) {
 		return NULL;
 	}
-	if (!verbose && (core->print->flags & R_PRINT_FLAGS_COLOROP)) {
-		// if function in place check optype for given offset
-		return colorforop (core, addr);
-	}
 	if (r_config_get_i (core->config, "scr.color") == 0) {
 		return NULL;
 	}
@@ -2221,9 +2217,12 @@ R_API const char *r_core_anal_optype_colorfor(RCore *core, ut64 addr, ut8 ch, bo
 		if (ficolor) {
 			free (const_color);
 			const_color = r_cons_pal_parse (core->cons, ficolor, NULL);
-			return const_color;
+			if (const_color) {
+				return const_color;
+			}
 		}
-		return NULL;
+		// if function in place check optype for given offset
+		return (core->print->flags & R_PRINT_FLAGS_COLOROP)? colorforop (core, addr): NULL;
 	}
 	ut64 type = r_core_anal_address (core, addr);
 	if (type & R_ANAL_ADDR_TYPE_EXEC) {
@@ -2408,6 +2407,32 @@ static const char *colorfor_cb(void *user, ut64 addr, ut8 ch, bool verbose) {
 	// verbose callers color by a value (pf pointers, pxw words), not by the byte at addr
 	const char *patched = verbose? NULL: r_core_patched_byte_color (core, addr);
 	return patched? patched: r_core_anal_optype_colorfor (core, addr, ch, verbose);
+}
+
+typedef struct {
+	RCore *core;
+	RVecPrintColorSpan *spans;
+} ColorSpansCtx;
+
+static bool colorspans_add(ut64 from, ut64 last, const char *name, void *user) {
+	ColorSpansCtx *ctx = user;
+	char *color = r_cons_pal_parse (ctx->core->cons, name, NULL);
+	if (color) {
+		const RPrintColorSpan span = { from, last, color };
+		RVecPrintColorSpan_push_back (ctx->spans, &span);
+	}
+	return true;
+}
+
+// explicit flag colors only, not the colors of patched bytes or of the op types
+static RVecPrintColorSpan *colorspans_cb(void *user, ut64 from, ut64 last) {
+	RCore *core = (RCore *)user;
+	if (!r_config_get_i (core->config, "scr.color")) {
+		return NULL;
+	}
+	ColorSpansCtx ctx = { core, RVecPrintColorSpan_new () };
+	r_flag_color_spans (core->flags, from, last, colorspans_add, &ctx);
+	return ctx.spans;
 }
 
 // The color of a byte written in the io cache this session, or NULL
@@ -2726,6 +2751,7 @@ R_API bool r_core_init(RCore *core) {
 	core->print->exists_var = exists_var;
 	core->print->disasm = __disasm;
 	core->print->colorfor = colorfor_cb;
+	core->print->colorspans = colorspans_cb;
 	core->print->hasrefs = hasrefs_cb;
 	core->print->get_comments = get_comments_cb;
 	core->print->get_section_name = get_section_name;

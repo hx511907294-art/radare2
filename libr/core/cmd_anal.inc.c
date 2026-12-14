@@ -2934,8 +2934,7 @@ static inline REsil *esil_new_setup(RCore *core) {
 	REsilOptions opt = r_esil_options (NULL, NULL);
 	opt.stacksize = r_config_get_i (core->config, "esil.stack.depth");
 	opt.iotrap = r_config_get_b (core->config, "esil.iotrap");
-	opt.addrsize = r_config_get_i (core->config, "esil.addr.size");
-	REsil *esil = r_esil_new (&opt);
+	REsil *esil = r_core_esil_new (core, core->anal->arch, &opt);
 	if (esil) {
 		esil->anal = core->anal;
 		r_io_bind (core->io, &(core->anal->iob));
@@ -2995,12 +2994,14 @@ static void mr2(void *null, ut64 addr, const ut8 *buf, int len) {
 }
 
 static void esilmemrefs(RCore *core, const char *expr) {
-	REsilOptions opt = r_esil_options (core->anal->reg, &core->anal->iob);
-	opt.addrsize = 0;
-	REsil *e = r_esil_new (&opt);
+	REsilOptions opt = r_esil_options (core->anal->reg, NULL);
+	REsil *e = r_core_esil_new (core, core->anal->arch, &opt);
+	if (!e) {
+		return;
+	}
+	r_esil_setup (e, core->anal, false, false, false);
 	r_esil_add_voyeur (e, NULL, mw2, R_ESIL_VOYEUR_MEM_WRITE);
 	r_esil_add_voyeur (e, NULL, mr2, R_ESIL_VOYEUR_MEM_READ);
-	e->anal = core->anal;	//XXX
 	r_esil_parse (e, expr);
 	r_esil_free (e);
 }
@@ -3291,7 +3292,7 @@ static void core_anal_bytes(RCore *core, const ut8 *buf, int len, int nops, int 
 			if (op.ptrsize) {
 				pj_kn (pj, "ptrsize", op.ptrsize);
 			}
-			pj_kn (pj, "stackptr", op.stackptr);
+			pj_kN (pj, "stackptr", op.stackptr);
 			if (op.direction != 0) {
 				pj_ks (pj, "direction", r_anal_op_direction_tostring (&op));
 			}
@@ -7921,7 +7922,11 @@ void cmd_anal_reg(RCore *core, const char *str) {
 			}
 			ut8 *buf = r_reg_get_bytes (core->dbg->reg, type, &len);
 			if (buf) {
+				// the register bytes are not memory, so the flags at 0 do not color them
+				const RPrintColorSpans colorspans = core->print->colorspans;
+				core->print->colorspans = NULL;
 				r_print_hexdump (core->print, 0LL, buf, len, 32, 4, 1);
+				core->print->colorspans = colorspans;
 				free (buf);
 			}
 		}

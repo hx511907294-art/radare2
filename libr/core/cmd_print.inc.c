@@ -336,7 +336,7 @@ static RCoreHelpMessage help_msg_pd = {
 	"pda", "", "disassemble all possible opcodes (byte per byte)",
 	"pdaj", "", "disassemble all possible opcodes (byte per byte) in JSON",
 	"pdb", "[j]", "disassemble basic block (j for JSON)",
-	"pdc", "[?][c]", "pseudo disassembler output in C-like syntax",
+	"pdc", "[?][c]", "decompile with cmd.pdc, highlighting the seek and PC in color",
 	"pdcb", "", "decompile the current basic block using cmd.pdc",
 	"pdC", "", "show comments found in N instructions",
 	"pde", "[q|qq|j] N", "disassemble N instructions following execution flow from current PC",
@@ -9273,22 +9273,16 @@ static int cmd_print(void *data, const char *input) {
 				len = len - (len % 4);
 				RStrBuf sb;
 				r_strbuf_init (&sb);
+				RVecPrintColorSpan *flag_colors = r_print_color_spans (core->print, core->addr, len);
 				for (i = 0; i < len; i += 4) {
 					const char *a, *b;
 					char *fn;
 					RPrint *p = core->print;
 					RFlagItem *f;
 					ut32 v = r_read_ble32 (core->block + i, be);
-					if (p && p->colorfor) {
-						a = p->colorfor (p->user, core->addr + i, v, true);
-						if (a && *a) {
-							b = Color_RESET;
-						} else {
-							a = b = "";
-						}
-					} else {
-						a = b = "";
-					}
+					a = r_print_word_color (p, flag_colors, core->addr + i, core->addr + i, v, false);
+					b = R_STR_ISNOTEMPTY (a)? Color_RESET: "";
+					a = r_str_get (a);
 					f = r_flag_get_at (core->flags, v, true);
 					fn = NULL;
 					if (f) {
@@ -9313,6 +9307,7 @@ static int cmd_print(void *data, const char *input) {
 				}
 				r_cons_print (core->cons, r_strbuf_get (&sb));
 				r_strbuf_fini (&sb);
+				RVecPrintColorSpan_free (flag_colors);
 			}
 			break;
 		case 'r': // "pxr"
@@ -9354,22 +9349,16 @@ static int cmd_print(void *data, const char *input) {
 			if (l != 0) {
 				const bool be = R_ARCH_CONFIG_IS_BIG_ENDIAN (core->rasm->config);
 				len = len - (len % 2);
+				RVecPrintColorSpan *flag_colors = r_print_color_spans (core->print, core->addr, len);
 				for (i = 0; i < len; i += 2) {
 					const char *a, *b;
 					char *fn;
 					RPrint *p = core->print;
 					RFlagItem *f;
 					ut64 v = (ut64)r_read_ble16 (core->block + i, be);
-					if (p && p->colorfor) {
-						a = p->colorfor (p->user, core->addr + i, v, true);
-						if (a && *a) {
-							b = Color_RESET;
-						} else {
-							a = b = "";
-						}
-					} else {
-						a = b = "";
-					}
+					a = r_print_word_color (p, flag_colors, core->addr + i, core->addr + i, v, false);
+					b = R_STR_ISNOTEMPTY (a)? Color_RESET: "";
+					a = r_str_get (a);
 					f = r_flag_get_at (core->flags, v, true);
 					fn = NULL;
 					if (f) {
@@ -9385,6 +9374,7 @@ static int cmd_print(void *data, const char *input) {
 					r_cons_printf (core->cons, "0x%08" PFMT64x " %s0x%04" PFMT64x "%s %s\n", (ut64)core->addr + i, a, v, b, r_str_get (fn));
 					free (fn);
 				}
+				RVecPrintColorSpan_free (flag_colors);
 			}
 			break;
 		case 'q': // "pxq"
@@ -9411,22 +9401,16 @@ static int cmd_print(void *data, const char *input) {
 				len = len - (len % 8);
 				RStrBuf sb;
 				r_strbuf_init (&sb);
+				RVecPrintColorSpan *flag_colors = r_print_color_spans (core->print, core->addr, len);
 				for (i = 0; i < len; i += 8) {
 					const char *a, *b;
 					char *fn;
 					RPrint *p = core->print;
 					RFlagItem *f;
 					ut64 v = r_read_ble64 (core->block + i, be);
-					if (p && p->colorfor) {
-						a = p->colorfor (p->user, core->addr + i, v, true);
-						if (a && *a) {
-							b = Color_RESET;
-						} else {
-							a = b = "";
-						}
-					} else {
-						a = b = "";
-					}
+					a = r_print_word_color (p, flag_colors, core->addr + i, core->addr + i, v, false);
+					b = R_STR_ISNOTEMPTY (a)? Color_RESET: "";
+					a = r_str_get (a);
 					f = r_flag_get_at (core->flags, v, true);
 					fn = NULL;
 					if (f) {
@@ -9449,6 +9433,7 @@ static int cmd_print(void *data, const char *input) {
 				}
 				r_cons_print (core->cons, r_strbuf_get (&sb));
 				r_strbuf_fini (&sb);
+				RVecPrintColorSpan_free (flag_colors);
 			}
 			break;
 		case 's': // "pxs"

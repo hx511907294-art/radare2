@@ -1173,6 +1173,22 @@ static void emulate_dfs(PDCState *state, RBitset *vis, HtUP *bytes, const ut8 *s
 static void pdc_emulate_blocks(PDCState *state) {
 	RCore *core = state->core;
 	RReg *reg = core->anal->reg;
+	r_reg_arena_push (reg);
+	const bool debugging = r_config_get_b (core->config, "cfg.debug");
+	const bool temp_stack = !debugging && !sdb_const_get (core->sdb, "aeim.fd", 0);
+	if (temp_stack) {
+		r_core_cmd0 (core, "aeim");
+	} else if (!debugging && !r_reg_getv (reg, "SP")) {
+		// Analysis can leave the stack mapped after clearing the registers.
+		REsil *esil = core->anal->esil;
+		if (esil && esil->stack_size) {
+			const ut64 sp = esil->stack_addr + (esil->stack_size / 2);
+			r_reg_setv (reg, "SP", sp);
+			if (!r_reg_getv (reg, "BP")) {
+				r_reg_setv (reg, "BP", sp);
+			}
+		}
+	}
 	int len = 0;
 	ut8 *saved = r_reg_arena_peek (reg, &len);
 	RBitset *vis = r_bitset_new ();
@@ -1216,8 +1232,11 @@ static void pdc_emulate_blocks(PDCState *state) {
 	}
 	ht_up_free (bytes);
 	r_bitset_free (vis);
-	r_reg_arena_poke (reg, saved, len);
 	free (saved);
+	if (temp_stack && sdb_const_get (core->sdb, "aeim.fd", 0)) {
+		r_core_cmd0 (core, "aeim-");
+	}
+	r_reg_arena_pop (reg);
 }
 
 // the raw render leads each line with the address column pdc strips
@@ -2473,8 +2492,8 @@ static bool pdc_decompile_function(RCore *core, const char *input, PDCState *par
 	r_config_hold (hc, "asm.addr", "asm.flags", "asm.lines.fcn", "asm.comments", "asm.switch", NULL);
 	r_config_hold (hc, "asm.functions", "asm.section", "asm.cmt.col", "asm.sub.names", NULL);
 	r_config_hold (hc, "scr.color", "emu.str", "asm.emu", "emu.write", NULL);
-	r_config_hold (hc, "io.cache", "asm.syntax", "asm.addr.relto", "asm.addr.base", NULL);
-	r_config_hold (hc, "emu.pre", "emu.bb", NULL);
+	r_config_hold (hc, "io.va", "io.cache", "asm.syntax", "asm.addr.relto", "asm.addr.base", NULL);
+	r_config_hold (hc, "emu.pre", "emu.bb", "asm.tabs", NULL);
 	r_config_set_i (core->config, "scr.color", 0);
 	r_config_set_b (core->config, "asm.stackptr", false);
 	r_config_set_b (core->config, "asm.pseudo", true);
@@ -2503,7 +2522,6 @@ static bool pdc_decompile_function(RCore *core, const char *input, PDCState *par
 	state.blocks = ht_up_new (NULL, pdc_block_free, NULL);
 	state.capture_ops = state.show_asm || r_config_get_b (core->config, "pdc.optimize");
 	r_io_cache_push (core->io);
-	r_core_cmd0 (core, "aeim");
 	pdc_emulate_blocks (&state);
 
 	r_strf_buffer (64);

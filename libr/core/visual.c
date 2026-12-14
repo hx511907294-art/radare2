@@ -4,7 +4,7 @@
 #include "visual_modes.h"
 #include <r_vec.h>
 
-#define NPF 5
+#define NPF 6
 #define PIDX (R_ABS (core->visual.printidx % NPF))
 #define KEY_ALTQ 0xc5
 
@@ -75,7 +75,7 @@ static RCoreHelpMessage help_msg_visual = {
 	"n/N", "seek next/prev function/flag/hit (scr.nkey)",
 	"g", "go/seek to given offset (g[g/G]<enter> to seek begin/end of file)",
 	"O", "toggle asm.pseudo and asm.esil",
-	"p/P", "rotate print modes (hex, disasm, debug, words, buf)",
+	"p/P", "rotate print modes (hex, disasm, debug, debug+pseudo, words, buf)",
 	"q", "back to radare shell",
 	"r", "toggle callhints/jmphints/leahints",
 	"R", "randomize color palette (ecr)",
@@ -109,6 +109,7 @@ static const char *printfmtSingle[NPF] = {
 	"pxw 64@r:SP;dr=;drcq;afsQ;pd $r",  // DEBUGGER
 	"prc", // OVERVIEW
 	"psb", // PC//  copypasteable views
+	"pdc", // DEBUGGER + DECOMPILER
 };
 
 static const char *printfmtColumns[NPF] = {
@@ -117,6 +118,7 @@ static const char *printfmtColumns[NPF] = {
 	"pCD",  // DEBUGGER
 	"pCA", // OVERVIEW
 	"pCc", // PC//  copypasteable views
+	NULL, // the pseudo debugger uses its single-column command
 };
 
 // to print the stack in the debugger view
@@ -268,10 +270,11 @@ static const char *vprintcmd(RCore *core) {
 			return tab->name + 1;
 		}
 	}
-	if (r_config_get_b (core->config, "scr.dumpcols")) {
+	const char *columns = printfmtColumns[PIDX];
+	if (columns && r_config_get_b (core->config, "scr.dumpcols")) {
 		free (core->stkcmd);
 		core->stkcmd = strdup (stackPrintCommand (core));
-		return printfmtColumns[PIDX];
+		return columns;
 	}
 	if (PIDX == 1 && r_config_get_b (core->config, "asm.pseudo.linear")) {
 		return "afsQ;pdcl";
@@ -444,6 +447,8 @@ static void printFormat(RCore *core, int next) {
 		core->visual.current5format += next;
 		core->visual.currentFormat = R_ABS (core->visual.current5format) % PRINT_5_FORMATS;
 		printfmtSingle[4] = print5Formats[core->visual.currentFormat];
+		break;
+	case R_CORE_VISUAL_MODE_DC:
 		break;
 	}
 }
@@ -1133,17 +1138,16 @@ static void setprintmode(RCore *core, int n) {
 	RCoreVisual *v = &core->visual;
 	RAnalOp op;
 
-	if (n > 0) {
-		v->printidx = R_ABS ((v->printidx + 1) % NPF);
-	} else if (n < 0) {
-		if (v->printidx) {
-			v->printidx--;
-		} else {
-			v->printidx = NPF - 1;
-		}
-	} else {
-		v->printidx = 0;
+	// the pseudo debugger rotates right after the debugger
+	static const RCoreVisualMode order[NPF] = {
+		R_CORE_VISUAL_MODE_PX, R_CORE_VISUAL_MODE_PD, R_CORE_VISUAL_MODE_DB,
+		R_CORE_VISUAL_MODE_DC, R_CORE_VISUAL_MODE_OV, R_CORE_VISUAL_MODE_CD
+	};
+	int pos = 0;
+	while (pos < NPF && order[pos] != PIDX) {
+		pos++;
 	}
+	v->printidx = n? order[(pos + NPF + (n > 0? 1: -1)) % NPF]: R_CORE_VISUAL_MODE_PX;
 	switch (v->printidx) {
 	case R_CORE_VISUAL_MODE_PD:
 	case R_CORE_VISUAL_MODE_DB:
@@ -2185,7 +2189,7 @@ beach:
 
 R_IPI bool isVisualDisasm(RCore *core) {
 	const int pidx = core->visual.printidx;
-	if (pidx == R_CORE_VISUAL_MODE_PD || pidx == R_CORE_VISUAL_MODE_DB) {
+	if (pidx == R_CORE_VISUAL_MODE_PD || pidx == R_CORE_VISUAL_MODE_DB || pidx == R_CORE_VISUAL_MODE_DC) {
 		return true;
 	}
 	const char *vcmd = r_config_get (core->config, "cmd.visual");
@@ -2557,6 +2561,8 @@ static void visual_windows(RCore *core) {
 			core->visual.current5format = b;
 			core->visual.currentFormat = R_ABS (core->visual.current5format) % PRINT_5_FORMATS;
 			printfmtSingle[4] = print5Formats[core->visual.currentFormat];
+			break;
+		case R_CORE_VISUAL_MODE_DC:
 			break;
 		}
 	}
@@ -2996,6 +3002,7 @@ static void handle_space_key(RCore *core, bool force) {
 			break;
 		case R_CORE_VISUAL_MODE_OV:
 		case R_CORE_VISUAL_MODE_CD:
+		case R_CORE_VISUAL_MODE_DC:
 			break;
 		}
 	}
@@ -3036,6 +3043,10 @@ R_API int r_core_visual_cmd(RCore *core, const char *arg) {
 	int wheelspeed = (is_wheel && !core->cons->drag_event)
 		? r_config_get_i (core->config, "scr.wheel.speed"): 1;
 	ch = visual_nkey (core, ch);
+	if (core->visual.printidx == R_CORE_VISUAL_MODE_DC && !strchr ("hjklJKsS", ch)) {
+		RCorePriv *priv = core->priv;
+		R_FREE (priv->pdc_text);
+	}
 	if (ch < 2) {
 		ch = process_get_click (core, ch);
 		if (!ch) {
@@ -4243,13 +4254,11 @@ R_API int r_core_visual_cmd(RCore *core, const char *arg) {
 
 static void visual_title(RCore *core, int color) {
 	bool showDelta = r_config_get_b (core->config, "asm.slow");
-	core->visual.oldpc = 0;
+	const bool debugging = r_config_get_b (core->config, "cfg.debug");
+	const ut64 curpc = debugging? r_debug_reg_get (core->dbg, "PC"): r_reg_getv (core->anal->reg, "PC");
 	const char *BEGIN = core->cons->context->pal.prompt;
 	const char *filename;
 	char pos[512], bar[512], pcs[32];
-	if (!core->visual.oldpc) {
-		core->visual.oldpc = r_debug_reg_get (core->dbg, "PC");
-	}
 	/* automatic block size */
 	int pc, hexcols = r_config_get_i (core->config, "hex.cols");
 	if (core->visual.autoblocksize) {
@@ -4273,6 +4282,7 @@ static void visual_title(RCore *core, int color) {
 			break;
 		case R_CORE_VISUAL_MODE_PD: // pd
 		case R_CORE_VISUAL_MODE_DB: // pd+dbg
+		case R_CORE_VISUAL_MODE_DC: // pdc+dbg
 		{
 			int bsize = core->cons->rows * 5;
 			if (core->print->screen_bounds > 1) {
@@ -4291,10 +4301,10 @@ static void visual_title(RCore *core, int color) {
 	if (r_config_get_i (core->config, "scr.scrollbar") == 2) {
 		r_core_cmd (core, "fz:", 0);
 	}
-	if (r_config_get_b (core->config, "cfg.debug")) {
-		ut64 curpc = r_debug_reg_get (core->dbg, "PC");
-		if (curpc && curpc != UT64_MAX && curpc != core->visual.oldpc) {
-			// check dbg.follow here
+	if (curpc && curpc != UT64_MAX && curpc != core->visual.oldpc) {
+		if (core->visual.printidx == R_CORE_VISUAL_MODE_DC) {
+			r_core_seek (core, curpc, true);
+		} else if (debugging && core->visual.oldpc) {
 			int follow = (int) (st64) r_config_get_i (core->config, "dbg.follow");
 			if (follow > 0) {
 				if ((curpc < core->addr) || (curpc > (core->addr + follow))) {
@@ -4303,9 +4313,9 @@ static void visual_title(RCore *core, int color) {
 			} else if (follow < 0) {
 				r_core_seek (core, curpc + follow, true);
 			}
-			core->visual.oldpc = curpc;
 		}
 	}
+	core->visual.oldpc = curpc;
 	RIOMap *map = r_io_map_get_at (core->io, core->addr);
 	RIODesc *desc = map ? r_io_desc_get (core->io, map->fd) : core->io->desc;
 	filename = desc? desc->name: "";
@@ -4408,7 +4418,7 @@ static void visual_title(RCore *core, int color) {
 					title = strdup ("\n");
 				}
 			} else {
-				char pm[32] = "[XADVC]";
+				char pm[32] = "[XADVCP]";
 				int i;
 				for (i = 0; i < 6; i++) {
 					if (core->visual.printidx == i) {
@@ -4991,7 +5001,9 @@ dodo:
 		const int ref = r_config_get_i (core->config, "dbg.slow");
 #if 1
 		// This is why multiple debug views dont work
-		if (core->visual.printidx == R_CORE_VISUAL_MODE_DB) {
+		const RCoreVisualMode mode = core->visual.printidx;
+		if (mode == R_CORE_VISUAL_MODE_DB || mode == R_CORE_VISUAL_MODE_DC) {
+			const char *code = (mode == R_CORE_VISUAL_MODE_DC)? "pdc": "pd $r";
 			const bool pxa = r_config_get_b (core->config, "stack.annotated");
 			const char *reg = r_config_get (core->config, "stack.reg");
 			const int size = r_config_get_i (core->config, "stack.size");
@@ -5007,8 +5019,8 @@ dodo:
 			if (R_STR_ISNOTEMPTY (cmdvhex)) {
 				snprintf (core->visual.debugstr, sizeof (core->visual.debugstr),
 					"?t0;f tmp;sr %s;%s;?t1;%s;%s?t1;"
-					"ss tmp;f-tmp;pd $r", reg, cmdvhex,
-					ref? "drr": "dr=", have_flags?"drcq;": "");
+					"ss tmp;f-tmp;%s", reg, cmdvhex,
+					ref? "drr": "dr=", have_flags?"drcq;": "", code);
 				core->visual.debugstr[sizeof (core->visual.debugstr) - 1] = 0;
 			} else {
 				const bool cfg_debug = r_config_get_b (core->config, "cfg.debug");
@@ -5018,13 +5030,13 @@ dodo:
 				snprintf (core->visual.debugstr, sizeof (core->visual.debugstr),
 					"%s?t0;f tmp;sr %s;%s %d@$$%c%d;"
 					"?t1;%s%s;"
-					"?t1;ss tmp;f-tmp;afal;pd $r",
+					"?t1;ss tmp;f-tmp;afal;%s",
 					cfg_debug? "diq;":"",
 					reg, pxa? "pxa": pxw, size, sign, absdelta,
 					have_flags? "drcq;": "",
-					ref? "drr": "dr=");
+					ref? "drr": "dr=", code);
 			}
-			printfmtSingle[2] = core->visual.debugstr;
+			printfmtSingle[mode] = core->visual.debugstr;
 		}
 #endif
 		r_cons_show_cursor (core->cons, false);
@@ -5169,6 +5181,9 @@ dodo:
 	if (core->visual.autoblocksize) {
 		r_core_block_size (core, core->visual.obs);
 	}
+	RCorePriv *priv = core->priv;
+	R_FREE (priv->pdc_text);
+	R_FREE (priv->pdc_key);
 	core->cons->teefile = teefile;
 	r_cons_set_cup (false);
 	r_cons_clear00 (core->cons);

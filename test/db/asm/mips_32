@@ -108,7 +108,86 @@ ad "cvt.w.s f0, f2" 24100046
 ad "cvt.w.d f0, f2" 24102046
 ad "cvt.s.w f0, f2" 20108046
 
+ad "ssnop" 40000000
+ad "ehb" c0000000
+ad "eret" 18000042
+ad "deret" 1f000042
+ad "rdhwr a0, 29" 3be8047c
+ad "clz a2, a1" 2030a670
+ad "clo a2, a1" 2130a670
+ad "seb a2, a0" 2034047c
+ad "seh a2, a0" 2036047c
+ad "wsbh a2, a0" a030047c
+ad "mul a2, a1, a0" 0230a470
+ad "madd a1, a0" 0000a470
+ad "maddu a1, a0" 0100a470
+ad "msub a1, a0" 0400a470
+ad "msubu a1, a0" 0500a470
+ad "rotr a2, a0, 3" c2302400
+ad "rotrv a2, a0, a3" 4630e400
+ad "rotr a0, a1, 0x1f" c2272500
+ad "ext a0, a1, 4, 3" 0011a47c
+ad "ext a0, a1, 0, 0x20" 00f8a47c
+ad "ins a0, a1, 2, 5" 8430a47c
+ad "ins a0, a1, 0x1f, 1" c4ffa47c
+adE "ins a0, a1, 0x1f, 1" 7ca4ffc4
+ad "syscall" 0c000000
+ad "syscall 0xad2d" 4c4b2b00
+ad "syscall 0xfffff" ccffff03
+ad "break" 0d000000
+ad "break 1" 0d000100
+adE "break 1" 0001000d
+ad "break 0x44, 0x22d" 4d8b4400
+ad "break 0x3ff, 0x3ff" cdffff03
+ad "sdbbp" 3f000070
+ad "sdbbp 0x19cac" 3f2b6770
+ad "sdbbp 0xfffff" ffffff73
+
+ad "movt a0, a1, fcc2" 0120a900
+ad "movf a0, a1, fcc0" 0120a000
+ad "movf a0, a1, fcc7" 0120bc00
+ad "mfhc1 a0, f0" 00006444
+ad "mthc1 a0, f0" 0000e444
+ad "ctc1 a0, 31" 00f8c444
+ad "floor.w.s f8, f30" 0ff20046
+ad "floor.w.d f8, f30" 0ff22046
+ad "ceil.w.s f8, f30" 0ef20046
+ad "ceil.w.d f8, f30" 0ef22046
+ad "round.w.s f8, f30" 0cf20046
+ad "round.w.d f8, f30" 0cf22046
+ad "c.f.s f2, f4" 30100446
+ad "c.eq.s fcc2, f2, f4" 32120446
+adE "c.eq.s fcc2, f2, f4" 46041232
+ad "c.lt.d fcc7, f2, f4" 3c172446
+ad "c.eq.s f2, f4" 32100446
+adE "c.eq.s f2, f4" 46041032
+ad "c.lt.s f2, f4" 3c100446
+ad "c.le.d f2, f4" 3e102446
+ad "c.ule.s f2, f4" 37100446
+ad "c.ngt.d f2, f4" 3f102446
+ad "bc1f 0x44" 10000045
+ad "bc1t fcc2, 0x44" 10000945
+adE "bc1t fcc2, 0x44" 45090010
+ad "bc1fl 0x44" 10000245
+ad "bc1tl fcc3, 0x44" 10000f45
+ad "bc1t fcc7, 0x1000" feff1d45 0x1004
+
 # Alternate assembler spellings.
+a "movf a0, a1, 7" 0120bc00
+a "bc1t 7, 0x44" 10001d45
+a "c.eq.s $fcc2, $f2, $f4" 32120446
+a "mfhc0 a0, t4" 00604440
+a "mthc0 a0, $12, 7" 0760c440
+a "rdhwr $a0, $29" 3be8047c
+a "break 1, 0" 0d000100
+a "mtc0 a0, $12, 2" 02608440
+aE "mtc0 $a0, $12, 2" 40846002
+a "mtc0 a0, 12, 2" 02608440
+a "mfc0 a0, $12" 00600440
+a "add $a0, $a1, $a2" 2020a600
+a "add $fp, $a1, $a2" 20f0a600
+a "lw $ra, 4($fp)" 0400df8f
+a "cfc1 a0, $f31" 00f84444
 a "lw t0, (sp)" 0000a88f
 a "sw zero, (zero)" 000000ac
 a "mfc0 t0, v0" 00100840
@@ -124,12 +203,73 @@ aE "addiu v0 v1 33" 24620021
 a "sll t0, t1, -0" 00400900
 a "sll t0, t1, 31" c0470900
 a "ori t0, zero, 0badh" ad0b0834
+a "ori t0, zero, 0b1010_0101" a5000834
+a "ori t0, zero, 1u8" ff000834
 a "j -4" ffffff0b 0xfffffff8
 a "b -4" ffff0010 0xfffffffc
 a "ori t0, t1, 65535" ffff2835
 a "jalr ra, a0" 09f88000
+a "jalr s3 s5" 0998a002
+a "add.s $f0, $f1, $f2" 00080246
 
 # Invalid operands.
+!a "movt a0, a1, 8"
+!a "movf a0, a1, fcc8"
+!a "bc1t 8, 0x1000"
+!a "bc1t fcc1, 0x1002"
+!a "bc1t fcc1, 0x40000"
+!a "bc2f cc8, 0x44"
+!a "c.eq.s fcc9, f2, f4"
+!a "c.eq.s fcc, f2, f4"
+!a "c.eq.s f2, f2, f4"
+!a "c.eq.s fcc2, f2"
+!a "mthc0 a0, $12, 8"
+!a "mfhc1 a0, f0, 1"
+!a "ins a0, a1, 2"
+!a "ins a0, a1, 2, 0"
+!a "ins a0, a1, 31, 2"
+!a "ext a0, a1, 31, 2"
+!a "ext a0, a1, 32, 1"
+!a "ext a0, a1, 0, 33"
+!a "ext a0, a1, 0, 1, 2"
+!a "ext a0, a1, 0, -1"
+!a "rotr a0, a1, 32"
+!a "clz 32, a0"
+!a "rdhwr a0, $32"
+!a "break 1024"
+!a "break 1, 1024"
+!a "break 0, 1, 2"
+!a "syscall 0x100000"
+!a "syscall -1"
+!a "sdbbp 0x100000"
+!a "add t0, f2, t1"
+!a "mul.s f0, t1, f2"
+!a "lwc1 t0, 4(sp)"
+!a "add t0,, t1, t2"
+!a "add t0, t1, t2,"
+!a "add t0, 4(t1)"
+!a "lw t0, 4(sp,)"
+!a "cache a0, 4(t0)"
+!a "lw t0, 4,(sp)"
+!a "addi t0, t1, 0t"
+!a "ori t0, t1, 0b"
+!a "ori t0, t1, 0b_"
+!a "ori t0, t1, 0b10000000000000000000000000000000000000000000000000000000000000000"
+!a "addi t0, t1, 1unknown"
+!a "addi t0, t1, 1u"
+!a "mtc0 a0, $12, 8"
+!a "mtc0 a0, $32, 0"
+!a "add $a0, $, a2"
+!a "add $$a0, a1, a2"
+!a "addi a0, a1, $12"
+!a "addi a0, a1, a2"
+!a "addi a0, a1, 65536"
+!a "addi a0, a1, -32769"
+!a "andi a0, a1, 0x10000"
+!a "j 0x1002"
+!a "j a0"
+!a "sll a0, a1, 33"
+!a "sll a0, a1, a2"
 !a "mtc0 t0, s0, 8"
 !a "mfc0 t0, s0, -1"
 !a "mfc1 t0, f1, 1"
@@ -192,6 +332,12 @@ a "jalr ra, a0" 09f88000
 !d 0800a8df
 
 REQUIRE=cs5
+ad "bc0f 0x44" 10000041
+ad "bc0fl cc2, 0x44" 10000a41
+ad "bc2f 0x44" 10000049
+ad "bc2t cc5, 0x44" 10001549
+ad "bc2tl cc5, 0x44" 10001749
+ad "mtc0 a0, t4, 2" 02608440
 ad "teqi s0, 0xea63" 63ea0c06 0x1000
 ad "lw t0, (sp)" 0000a88f
 ad "sw zero, (zero)" 000000ac
@@ -203,6 +349,12 @@ ad "mfc0 t0, s0, 0" 00800840
 ad "j 0x10000000" 00000008 0x0ffffffc
 
 REQUIRE=cs6
+a "bc0f 0x44" 10000041
+a "bc0fl cc2, 0x44" 10000a41
+a "bc2f 0x44" 10000049
+a "bc2t cc5, 0x44" 10001549
+a "bc2tl cc5, 0x44" 10001749
+ad "mtc0 a0, 12, 2" 02608440
 ad "teqi s0, -0x159d" 63ea0c06 0x1000
 ad "lw t0, 0(sp)" 0000a88f
 ad "sw zero, 0(zero)" 000000ac

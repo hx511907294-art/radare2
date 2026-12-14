@@ -399,6 +399,7 @@ static bool cb_archdecoder(void *user, void *data) {
 	}
 	if (*node->value) {
 		if (r_arch_use_decoder (core->anal->arch, node->value)) {
+			r_core_esil_sync_addr_size (core);
 			return true;
 		}
 		R_LOG_ERROR ("arch.decoder: cannot find '%s'", node->value);
@@ -947,6 +948,7 @@ static bool cb_asmbits(void *user, void *data) {
 			R_LOG_ERROR ("asm.arch: Cannot setup '%d' bits analysis engine", bits);
 			ret = false;
 		}
+		r_core_esil_sync_addr_size (core);
 	}
 	r_debug_set_arch (core->dbg, core->anal->config->arch, bits);
 	const bool load_from_debug = r_config_get_b (core->config, "cfg.debug");
@@ -1790,22 +1792,32 @@ static void list_decompiler(RCore *core, PJ *pj, RConfigNode *node, const char *
 R_IPI void r_core_list_decompilers(RCore *core, PJ *pj, RConfigNode *node) {
 	list_decompiler (core, pj, node, "pdc");
 	list_decompiler (core, pj, node, "CLd"); // dwarf line-info source view
+	static const struct {
+		const char *plugin;
+		const char *command;
+	} decompilers[] = {
+		{ "r2retdec", "pdz" },
+		{ "decai", "decai" },
+		{ "r2jadx", "r2jadx" },
+		{ "r2ghidra", "pdg" },
+		{ "r2zword", "pdw" },
+		{ "r2sleigh", "pd:s" },
+		{ "decomp", "pd:vd" },
+		{ "core_hbc", "pd:h" },
+		{ "r2garlic", "pd:G" },
+		{ "revng", "pd:r" },
+		{ "pdq", "pdq" },
+	};
 	RListIter *iter;
 	RCorePluginSession *cps;
 	r_list_foreach (core->rcmd->libstore->plugins, iter, cps) {
 		const char *name = cps->plugin->meta.name;
-		if (!strcmp (name, "r2retdec")) {
-			list_decompiler (core, pj, node, "pdz");
-		} else if (!strcmp (name, "decai")) {
-			list_decompiler (core, pj, node, "decai");
-		} else if (!strcmp (name, "r2jadx")) {
-			list_decompiler (core, pj, node, "r2jadx");
-		} else if (!strcmp (name, "r2ghidra")) {
-			list_decompiler (core, pj, node, "pdg");
-		} else if (!strcmp (name, "r2zword")) {
-			list_decompiler (core, pj, node, "pdw");
-		} else if (!strcmp (name, "r2sleigh")) {
-			list_decompiler (core, pj, node, "pd:s");
+		size_t i;
+		for (i = 0; i < R_ARRAY_SIZE (decompilers); i++) {
+			if (!strcmp (name, decompilers[i].plugin)) {
+				list_decompiler (core, pj, node, decompilers[i].command);
+				break;
+			}
 		}
 	}
 	if (r_config_node_get (core->config, "r2dec.asm")) {
@@ -1826,6 +1838,9 @@ static bool cb_cmdpdc(void *user, void *data) {
 	if (*node->value == '?') {
 		r_core_list_decompilers (core, NULL, NULL);
 		return false;
+	}
+	if (*node->value) {
+		update_cmdpdc_options (core, node);
 	}
 	return true;
 }
@@ -2276,6 +2291,16 @@ static bool cb_esilmaxbacksteps(void *user, void *data) {
 	if (core->esil.reg) {	//hack
 		r_core_esil_set_max_stepback (core, node->i_value);
 	}
+	return true;
+}
+
+static bool cb_esiladdrsize(void *user, void *data) {
+	RConfigNode *node = data;
+	if (node->i_value > 64 || !isdigit ((ut8)*node->value)) {
+		R_LOG_ERROR ("esil.addr.size must be 0 (auto) or between 1 and 64");
+		return false;
+	}
+	r_core_esil_sync_addr_size (user);
 	return true;
 }
 
@@ -2773,6 +2798,7 @@ static bool cb_iomask(void *user, void *data) {
 	RConfigNode *node = (RConfigNode *)data;
 	core->io->mask = node->i_value;
 	core->flags->mask = node->i_value;
+	core->print->colormask = node->i_value;
 	return true;
 }
 
@@ -4293,7 +4319,7 @@ R_API int r_core_config_init(RCore *core) {
 	SETI ("esil.stack.size", 0xf0000, "set stack size in ESIL VM");
 	SETI ("esil.stack.addr", 0x100000, "set stack address in ESIL VM");
 	SETS ("esil.stack.pattern", "0", "specify fill pattern to initialize the stack (0, w, d, i)");
-	SETI ("esil.addr.size", 64, "maximum address size in accessed by the ESIL VM");
+	SETICB ("esil.addr.size", 0, &cb_esiladdrsize, "wrap ESIL data accesses at this address width in bits (0 = architecture default, 64 = no truncation)");
 	SETB ("esil.breakoninvalid", "false", "break esil execution when instruction is invalid");
 	SETI ("esil.timeout", 0, "a timeout (in seconds) for when we should give up emulating");
 	SETCB ("esil.traprevert", "false", &cb_esiltraprevert, "Revert the entire expression, when esil traps, instead of just the pc");

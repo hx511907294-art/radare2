@@ -71,7 +71,7 @@ static RCoreHelpMessage help_msg_tf = {
 	"tf", " <name>", "show function signature",
 	"tf-", "<name>", "delete function type (supports glob with *)",
 	"tfc", " [name]", "list all/given function signatures in C format with newlines",
-	"tfcj", " <name>", "same as above but in JSON",
+	"tfcj", " [name]", "list all/given function signatures in JSON (alias for tfj)",
 	"tfe", " <name>", "edit function signature with cfg.editor",
 	"tfj", "", "list all function definitions in JSON",
 	"tfj", " <name>", "show function signature in JSON",
@@ -1682,19 +1682,31 @@ static bool printkey_cb(void *user, const char *k, const char *v) {
 }
 
 // maybe dupe?. should return char *instead of print for reusability
+// Use the exact key. Recovered arguments can exist without a declaration,
+// and a struct with the same name can overwrite the top-level function tag.
+static bool has_function_type(RCore *core, const char *name) {
+	Sdb *tdb = core->anal->sdb_types;
+	const char *kind = sdb_const_get (tdb, name, 0);
+	if ((kind && !strcmp (kind, "func"))
+		|| sdb_const_getf (tdb, NULL, "func.%s.ret", name)
+		|| sdb_const_getf (tdb, NULL, "func.%s.args", name)) {
+		return true;
+	}
+	R_LOG_ERROR ("Cannot find '%s' function type", name);
+	r_core_return_code (core, R_CMD_RC_FAILURE);
+	return false;
+}
+
 static void printFunctionTypeC(RCore *core, const char *input) {
 	Sdb *TDB = core->anal->sdb_types;
-	r_strf_buffer (256);
-	char *res = sdb_querys (TDB, NULL, -1, r_strf ("func.%s.args", input));
 	const char *name = r_str_trim_head_ro (input);
+	if (!has_function_type (core, name)) {
+		return;
+	}
 	int i, args = sdb_num_getf (TDB, NULL, "func.%s.args", name);
 	const char *ret = sdb_const_getf (TDB, NULL, "func.%s.ret", name);
 	if (!ret) {
 		ret = "void";
-	}
-	if (!ret || !name) {
-		// missing function name specified
-		return;
 	}
 
 	r_cons_printf (core->cons, "%s %s (", ret, name);
@@ -1712,7 +1724,6 @@ static void printFunctionTypeC(RCore *core, const char *input) {
 		free (type);
 	}
 	r_cons_printf (core->cons, ");\n");
-	free (res);
 }
 
 static void printFunctionTypeJson(TypePrintCtx *ctx, const char *input) {
@@ -1783,6 +1794,10 @@ static void printFunctionTypeJson(TypePrintCtx *ctx, const char *input) {
 }
 
 static void printFunctionType(RCore *core, const char *input) {
+	if (!has_function_type (core, r_str_trim_head_ro (input))) {
+		r_cons_print (core->cons, "null");
+		return;
+	}
 	PJ *pj = r_core_pj_new (core);
 	TypePrintCtx ctx = { .core = core, .cons = core->cons, .pj = pj };
 	printFunctionTypeJson (&ctx, input);
@@ -2068,9 +2083,8 @@ R_API void r_core_link_stroff(RCore *core, RAnalFunction *fcn) {
 	REsilOptions opt = r_esil_options (NULL, NULL);
 	opt.stacksize = r_config_get_i (core->config, "esil.stack.depth");
 	opt.iotrap = r_config_get_i (core->config, "esil.iotrap");
-	opt.addrsize = r_config_get_i (core->config, "esil.addr.size");
 	opt.ifaces.reg.reg = reg;
-	REsil *esil = r_esil_new (&opt);
+	REsil *esil = r_core_esil_new (core, core->anal->arch, &opt);
 	if (!esil) {
 		r_reg_free (reg);
 		return;
@@ -2257,6 +2271,15 @@ static int cmd_test(RCore *core, const char *input) {
 	}
 	free (filePath);
 	return 0;
+}
+
+static void print_function_types_json(RCore *core, const char *args) {
+	if (*args == ' ') {
+		printFunctionType (core, args);
+		r_cons_newline (core->cons);
+	} else {
+		print_keys (core, stdiffunc, printfunc_json_cb, true);
+	}
 }
 
 static int cmd_type(void *data, const char *input) {
@@ -3140,7 +3163,9 @@ static int cmd_type(void *data, const char *input) {
 			break;
 		}
 		case 'c': // "tfc"
-			if (input[2] == ' ') {
+			if (input[2] == 'j') { // "tfcj"
+				print_function_types_json (core, input + 3);
+			} else if (input[2] == ' ') {
 				printFunctionTypeC (core, input + 3);
 			} else {
 				// No argument: print all function signatures in C syntax
@@ -3164,12 +3189,7 @@ static int cmd_type(void *data, const char *input) {
 			}
 			break;
 		case 'j': // "tfj"
-			if (input[2] == ' ') {
-				printFunctionType (core, input + 2);
-				r_cons_newline (core->cons);
-			} else {
-				print_keys (core, stdiffunc, printfunc_json_cb, true);
-			}
+			print_function_types_json (core, input + 2);
 			break;
 		case 'v': // "tfv"
 			if (input[2] == ' ') {
