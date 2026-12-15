@@ -396,6 +396,7 @@ static RCoreHelpMessage help_msg_ae = {
 	"aepc", " [addr]", "change esil PC to this address",
 	"aer", "[?] [..]", "handle ESIL registers like 'ar' or 'dr' does",
 	"aes", "[?]", "perform emulated debugger step",
+	"aeE[j]", "", "infer selectors, calldata types and state mutability from deployed EVM code (-a evm)",
 	"aev", " [esil]", "visual esil debugger for expression or current instruction",
 	"aex", " [hex]", "evaluate opcode expression",
 	NULL
@@ -6334,46 +6335,50 @@ RFlagItem *item = r_flag_get_in (core->flags, v);
 	afsv_flush (core, sb, pj);
 }
 
+typedef struct {
+	RCore *core;
+	PJ *pj;
+	HtUU *pending; // callees left to emit per caller
+	HtUU *emitted;
+	RVecAddr *leafs;
+} AflaData;
+
 static bool afla_leafs(void *user, const ut64 addr, const void *data) {
-	// RCore *core = (RCore *)user;
-	ReverseCallData *rcd = (ReverseCallData*)user;
-	RVecAddr *va = (RVecAddr *)data;
-	if (RVecAddr_empty (va)) {
-		if (rcd->pj) {
-			pj_n (rcd->pj, addr);
-		} else {
-			r_cons_printf (rcd->core->cons, "0x%08"PFMT64x"\n", addr);
-		}
-		RVecAddr_push_back (rcd->list, &addr);
-		RVecAddr_push_back (rcd->togo, &addr);
+	AflaData *ad = (AflaData *)user;
+	bool found = false;
+	if (!ht_uu_find (ad->pending, addr, NULL) && !ht_uu_find (ad->emitted, addr, &found)) {
+		RVecAddr_push_back (ad->leafs, &addr);
 	}
 	return true;
 }
 
-static bool afla_purge(void *user, const ut64 key, const void *val) {
-	ut64 *v, *v2;
-	ReverseCallData *rcd = (ReverseCallData*)user;
-	RVecAddr *va = (RVecAddr *)val;
-	rcd->inloop = true;
-	int index = 0;
-	bool hasdone = false;
-repeat:
-	index = 0;
-	R_VEC_FOREACH (va, v) {
-		R_VEC_FOREACH (rcd->togo, v2) {
-			if (*v == *v2) {
-				RVecAddr_remove (va, index);
-				hasdone = true;
-				goto repeat;
-			}
+static bool afla_count(void *user, const ut64 key, const void *val) {
+	AflaData *ad = (AflaData *)user;
+	ht_uu_insert (ad->pending, key, RVecAddr_length ((RVecAddr *)val));
+	return true;
+}
+
+static bool afla_callers(void *user, const ut64 key, const void *val) {
+	HtUP *callers = (HtUP *)user;
+	ut64 *callee;
+	R_VEC_FOREACH ((RVecAddr *)val, callee) {
+		RVecAddr *va = ht_up_find (callers, *callee, NULL);
+		if (!va) {
+			va = RVecAddr_new ();
+			ht_up_insert (callers, *callee, va);
 		}
-		index++;
-	}
-	if (!hasdone) {
-		R_LOG_DEBUG ("Leaving an infinite loop before it's too late");
-		rcd->inloop = false;
+		RVecAddr_push_back (va, &key);
 	}
 	return true;
+}
+
+static void afla_emit(AflaData *ad, ut64 addr) {
+	ht_uu_insert (ad->emitted, addr, 1);
+	if (ad->pj) {
+		pj_n (ad->pj, addr);
+	} else {
+		r_cons_printf (ad->core->cons, "0x%08"PFMT64x"\n", addr);
+	}
 }
 
 static void cmd_aflp(RCore *core, const char *input) {
@@ -6501,45 +6506,49 @@ static void cmd_afla(RCore *core, const char *input) {
 		}
 		RVecAnalRef_free (xrefs);
 	}
-	// first entries that have no xrefs .. wtf .. maybe this must be ignored? its main?
-	ut64 *v;
 	RVecAddr_free (unrefed);
-	ReverseCallData rcd = {
+	// emit leaf functions level by level, a caller goes once all its callees are out
+	AflaData ad = {
 		.core = core,
-		.togo = RVecAddr_new (),
-		.list = RVecAddr_new (),
-		.inloop = true,
-		.pj = pj
+		.pj = pj,
+		.pending = ht_uu_new0 (),
+		.emitted = ht_uu_new0 (),
+		.leafs = RVecAddr_new (),
 	};
-	do {
-		ht_up_foreach (ht, afla_leafs, &rcd);
-		rcd.inloop = false;
-		ht_up_foreach (ht, afla_purge, &rcd);
-		R_VEC_FOREACH (rcd.togo, v) {
-			RVecAddr *va = ht_up_find (ht, *v, NULL);
-			RVecAddr_free (va);
-			ht_up_delete (ht, *v);
+	HtUP *callers = ht_up_new0 ();
+	ht_up_foreach (ht, afla_count, &ad);
+	ht_up_foreach (ht, afla_callers, callers);
+	ut64 *v;
+	for (;;) {
+		RVecAddr_clear (ad.leafs);
+		ht_up_foreach (ht, afla_leafs, &ad);
+		if (RVecAddr_empty (ad.leafs) || r_cons_is_breaked (core->cons)) {
+			break;
 		}
-		RVecAddr_free (rcd.togo);
-		rcd.togo = RVecAddr_new ();
-	} while (rcd.inloop);
-	RVecAddr_free (rcd.togo);
-
-	// add missing entries here
+		R_VEC_FOREACH (ad.leafs, v) {
+			afla_emit (&ad, *v);
+		}
+		R_VEC_FOREACH (ad.leafs, v) {
+			RVecAddr *va = ht_up_find (callers, *v, NULL);
+			if (!va) {
+				continue;
+			}
+			ut64 *c;
+			R_VEC_FOREACH (va, c) {
+				bool found = false;
+				ut64 n = ht_uu_find (ad.pending, *c, &found);
+				if (found && n > 0) {
+					ht_uu_update (ad.pending, *c, n - 1);
+				}
+			}
+		}
+	}
+	// recursive cycles and unreferenced functions
 	r_list_foreach (core->anal->fcns, iter, fcn) {
 		bool found = false;
-		R_VEC_FOREACH (rcd.list, v) {
-			if (*v == fcn->addr) {
-				found = true;
-				break;
-			}
-		}
+		ht_uu_find (ad.emitted, fcn->addr, &found);
 		if (!found) {
-			if (pj) {
-				pj_n (pj, fcn->addr);
-			} else {
-				r_cons_printf (core->cons, "0x%08"PFMT64x"\n", fcn->addr);
-			}
+			afla_emit (&ad, fcn->addr);
 		}
 	}
 	if (pj) {
@@ -6548,7 +6557,11 @@ static void cmd_afla(RCore *core, const char *input) {
 		r_cons_println (core->cons, s);
 		free (s);
 	}
-	RVecAddr_free (rcd.list);
+	RVecAddr_free (ad.leafs);
+	ht_uu_free (ad.pending);
+	ht_uu_free (ad.emitted);
+	ht_up_foreach (callers, afba_free_vec, NULL);
+	ht_up_free (callers);
 	ht_up_foreach (ht, afba_free_vec, NULL);
 	ht_up_free (ht);
 }
@@ -9391,8 +9404,7 @@ static void cmd_aespc(RCore *core, ut64 addr, ut64 until_addr, int ninstr) {
 }
 
 static void r_anal_aefa(RCore *core, const char *arg) {
-	const char *pc = r_reg_alias_getname (core->anal->reg, R_REG_ALIAS_PC);
-	R_RETURN_IF_FAIL (pc);
+	R_RETURN_IF_FAIL (r_reg_alias_getname (core->anal->reg, R_REG_ALIAS_PC));
 	ut64 to = r_num_math (core->num, arg);
 	ut64 at, from = core->addr;
 	RAnalFunction *fcn = r_anal_get_fcn_in (core->anal, to, -1);
@@ -9414,7 +9426,8 @@ static void r_anal_aefa(RCore *core, const char *arg) {
 	}
 	ut64 off = core->addr;
 	for (at = from; at < to ; at++) {
-		r_reg_setv (core->anal->reg, pc, at);
+		// resolve the alias at use: arch or bits hints reload the reg profile and free its alias names
+		r_reg_setv (core->anal->reg, "PC", at);
 		// XXX do not use commands, here, just use the api
 		RAnalOp *op = r_core_anal_op (core, at, R_ARCH_OP_MASK_BASIC | R_ARCH_OP_MASK_HINT);
 		ut64 until_addr = UT64_MAX;
@@ -10244,6 +10257,8 @@ static void cmd_aea(RCore *core, const char *input, bool maxbytes) {
 	r_reg_setv (reg, "PC", pc);
 }
 
+#include "cmd_anal_evm.inc.c"
+
 static void cmd_anal_esil(RCore *core, const char *input, bool verbose) {
 	REsil *esil = core->anal->esil;
 	ut64 addr = core->addr;
@@ -10255,6 +10270,9 @@ static void cmd_anal_esil(RCore *core, const char *input, bool verbose) {
 	switch (input[0]) {
 	case '!': // "ae!"
 		esil_compile (core, input + 1);
+		break;
+	case 'E': // "aeE"
+		cmd_anal_evm (core, input + 1);
 		break;
 	case 'v': // "aev"
 		r_core_visual_esil (core, r_str_trim_head_ro (input + 1));
@@ -10335,12 +10353,13 @@ static void cmd_anal_esil(RCore *core, const char *input, bool verbose) {
 				op = NULL;
 			}
 		} else if (input[1] == 'c') { // "aecc"
-			const char *pc = r_reg_alias_getname (core->anal->reg, R_REG_ALIAS_PC);
 			st64 maxsteps = r_config_get_i (core->config, "esil.maxsteps");
 			ut64 countsteps = 0;
 			for (; !maxsteps || countsteps < maxsteps; countsteps++) {
 				const bool step_ok = r_core_esil_step (core, UT64_MAX, NULL, NULL, false);
 				r_core_cmd0 (core, ".ar*");
+				// resolve the alias at use: arch or bits hints reload the reg profile and free its alias names
+				const char *pc = r_reg_alias_getname (core->anal->reg, R_REG_ALIAS_PC);
 				addr = r_num_get (core->num, pc);
 				if (!step_ok) {
 					break;
@@ -15796,7 +15815,8 @@ static void cmd_aaa(RCore *core, const char *input) {
 #if 1
 	// TODO: should not be run sometimes
 	// Run afvn in all fcns
-	if (r_config_get_b (core->config, "anal.vars")) {
+	// plain aa already recovered the variables in cmd_aa
+	if (input[0] == 'a' && r_config_get_b (core->config, "anal.vars")) {
 		logline (core, 15, "Analyze all functions arguments/locals (afva@@F)");
 		// r_core_cmd0 (core, "afva@@f");
 		r_core_cmd0 (core, "afva@@F");

@@ -139,7 +139,7 @@ static RCoreHelpMessage help_msg_pF = {
 	"pFa", "[jqt] [len]", "decode ASN1/DER from current block (PEM is B64(DER))",
 	"pFA", "[j] [len]", "decode Android Binary XML from current block",
 	"pFb", "[vj] [len]", "decode raw proto buffers in (verbose, JSON) format",
-	"pFB", "[j] [len]", "decode iOS Binary PLIST from current block",
+	"pFB", "[j] [len]", "decode Apple XML or binary plist from current block",
 	"pFJ", "[len]", "decode JWT from current block",
 	"pFJz", "[len]", "decode null-terminated JWT from current block",
 	"pFo", "[j] [len]", "decode ASN1 OID",
@@ -179,9 +179,10 @@ static RCoreHelpMessage help_msg_pr = {
 };
 
 static RCoreHelpMessage help_msg_prg = {
-	"Usage: prg[?ilor]", " [len]", "print raw inflated/decompressed block",
+	"Usage: prg[?ijlor]", " [len]", "print raw inflated/decompressed block",
 	"prg", "", "print gunzipped data of current block",
-	"prgl", "", "decompress current block using LZ4 (adjust blocksize)",
+	"prgl", "", "decompress a raw LZ4 block (adjust blocksize)",
+	"prgj", "", "decode one LZ4 frame or LZMA-Alone stream, print sizes and one block of hex JSON",
 	"prgi", "", "show consumed bytes when inflating",
 	"prgo", "", "show output bytes after inflating",
 	"prgr", "", "print raw deflate decompressed data (no ZLIB headers)",
@@ -900,6 +901,8 @@ static void append_section_addr_prefix(RCore *core, ut64 at, bool show_section, 
 		r_strbuf_fini (&asb);
 	}
 }
+
+#include "r/stream.inc.c"
 
 static void cmd_prcn(RCore *core, const ut8 *block, int len, bool bitsmode) {
 	int i, j;
@@ -1857,6 +1860,8 @@ static void cmd_pFx(RCore *core, const char *input, const ut8 *data, int size) {
 	}
 }
 
+#include "cmd_print_plist.inc.c"
+
 static void cmd_print_fromage(RCore *core, const char *input, const ut8 *data, int size) {
 	switch (*input) {
 	case 'a': // "pFa" // DER/ASN1 encoding
@@ -1996,7 +2001,13 @@ static void cmd_print_fromage(RCore *core, const char *input, const ut8 *data, i
 		} else {
 			PJ *pj = r_core_pj_new (core);
 			if (size > 0) {
-				if (!r_bplist_parse (pj, data, size)) {
+				if (data[0] == '<' || data[0] == 0xef || IS_WHITECHAR (data[0])) {
+					if (!plist_xml (pj, data, size)) {
+						pj_free (pj);
+						R_LOG_ERROR ("XML plist parse error");
+						break;
+					}
+				} else if (!r_bplist_parse (pj, data, size)) {
 					R_LOG_ERROR ("bplist parse error");
 				}
 			} else {
@@ -8930,6 +8941,9 @@ static int cmd_print(void *data, const char *input) {
 				}
 			}
 			break;
+			case 'j': // "prgj"
+				print_stream_json (core);
+				break;
 			case 'l': // "prgl" // lz4
 			{
 				int consumed = 0;

@@ -14,29 +14,21 @@ static ut64 letter_divs[R_CORE_ASMQJMPS_LEN_LETTERS - 1] = {
 	R_CORE_ASMQJMPS_LETTERS
 };
 
-static int on_fcn_new(RAnal *_anal, void *_user, RAnalFunction *fcn) {
-	RCore *core = (RCore *)_user;
-	const char *cmd = r_config_get (core->config, "cmd.fcn.new");
+static void run_fcn_hook(RCore *core, ut64 addr, const char *key) {
+	const char *cmd = r_config_get (core->config, key);
 	if (R_STR_ISNOTEMPTY (cmd)) {
-		ut64 oaddr = core->addr;
-		ut64 addr = fcn->addr;
-		r_core_seek (core, addr, true);
-		r_core_cmd0 (core, cmd); // TODO: use r_core_cmd_at
-		r_core_seek (core, oaddr, true);
+		// Formatting copies the command before the hook can change its own setting.
+		r_core_cmdf_at (core, addr, "%s", cmd);
 	}
+}
+
+static int on_fcn_new(RAnal *_anal, void *_user, RAnalFunction *fcn) {
+	run_fcn_hook (_user, fcn->addr, "cmd.fcn.new");
 	return 0;
 }
 
 static int on_fcn_delete(RAnal *_anal, void *_user, RAnalFunction *fcn) {
-	RCore *core = (RCore *)_user;
-	const char *cmd = r_config_get (core->config, "cmd.fcn.delete");
-	if (R_STR_ISNOTEMPTY (cmd)) {
-		ut64 oaddr = core->addr;
-		ut64 addr = fcn->addr;
-		r_core_seek (core, addr, true);
-		r_core_cmd0 (core, cmd); // use r_core_cmd_at
-		r_core_seek (core, oaddr, true);
-	}
+	run_fcn_hook (_user, fcn->addr, "cmd.fcn.delete");
 	return 0;
 }
 
@@ -112,14 +104,7 @@ static int on_fcn_rename(RAnal *anal, void *_user, RAnalFunction *fcn, const cha
 		anal->flg_fcn_set (core->flags, fcn->name, fcn->addr, r_anal_function_size_from_entry (fcn));
 	}
 	rename_fcnsig (fcn, oname, fcn->name);
-	const char *cmd = r_config_get (core->config, "cmd.fcn.rename");
-	if (R_STR_ISNOTEMPTY (cmd)) {
-		ut64 oaddr = core->addr;
-		ut64 addr = fcn->addr;
-		r_core_seek (core, addr, true);
-		r_core_cmd0 (core, cmd); // use r_core_cmd_at
-		r_core_seek (core, oaddr, true);
-	}
+	run_fcn_hook (core, fcn->addr, "cmd.fcn.rename");
 	return 0;
 }
 
@@ -3762,40 +3747,9 @@ reaccept:
 				}
 				break;
 			default:
-				if (cmd == 'G') {
-					// silly http emulation over rap://
-					char line[256] = { 0 };
-					r_socket_read_block (c, (ut8 *)line, sizeof (line));
-					if (!r_str_ncpy (line, "ET /cmd/", 8)) {
-						char *cmd = line + 8;
-						char *http = strstr (cmd, "HTTP");
-						if (http && http > cmd) {
-							*http = 0;
-							http--;
-							if (*http == ' ') {
-								*http = 0;
-							}
-						}
-						r_str_uri_decode (cmd);
-						char *res = r_core_cmd_str (core, cmd);
-						if (res) {
-							r_socket_printf (c, "HTTP/1.0 %d %s\r\n%s"
-									"Connection: close\r\nContent-Length: %d\r\n\r\n",
-								200,
-								"OK",
-								"",
-								-1); // strlen (res));
-							r_socket_write (c, res, strlen (res));
-							free (res);
-						}
-						r_socket_flush (c);
-						r_socket_close (c);
-					}
-				} else {
-					R_LOG_ERROR ("[rap] unknown command 0x%02x", cmd);
-					r_socket_close (c);
-					R_FREE (ptr);
-				}
+				R_LOG_ERROR ("[rap] unknown command 0x%02x", cmd);
+				r_socket_close (c);
+				R_FREE (ptr);
 				if (r_config_get_i (core->config, "rap.loop")) {
 					R_LOG_INFO ("rap: waiting for new connection");
 					r_socket_free (c);

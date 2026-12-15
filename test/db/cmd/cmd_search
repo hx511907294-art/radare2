@@ -1652,7 +1652,7 @@ CMDS=<<EOF
 pm
 EOF
 EXPECT=<<EOF
-0x00000000 0 LZMA BE compressed data dictionary size: 32768 bytes
+0x00000000 0 LZMA compressed data, dictionary size: 8388608 bytes
 EOF
 RUN
 
@@ -1660,7 +1660,7 @@ NAME=pm lzma
 FILE=bins/other/smol.lzma
 CMDS=pm
 EXPECT=<<EOF
-0x00000000 0 LZMA LE compressed data dictionary size: 2162620 bytes
+0x00000000 0 LZMA compressed data, dictionary size: 8388608 bytes
 EOF
 RUN
 
@@ -2340,5 +2340,24 @@ EOF
 EXPECT_ERR=<<EOF
 INFO: See /? for help
 INFO: See /? for help
+EOF
+RUN
+
+NAME=/as syscall register survives a bits switch on a padding instruction
+FILE=-
+CMDS=<<EOF
+e asm.arch=x86
+e asm.bits=32
+e asm.os=linux
+wx 9090b801000000cd80b802000000cd80b803000000cd80b804000000cd80
+ahb 16 @ 1
+ahb 32 @ 2
+/as
+EOF
+EXPECT=<<EOF
+0x00000007 exit
+0x0000000e fork
+0x00000015 read
+0x0000001c write
 EOF
 RUN
