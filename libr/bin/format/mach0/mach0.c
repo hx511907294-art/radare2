@@ -34,6 +34,7 @@ typedef struct {
 
 typedef struct {
 	ut8 *imports;
+	RBuffer *symbols;
 	RSkipList *relocs;
 } RWalkBindChainsContext;
 
@@ -2547,6 +2548,7 @@ void *MACH0_(mach0_free)(struct MACH0_(obj_t) * mo) {
 	}
 	if (mo->relocs_loaded) {
 		r_skiplist_free (mo->relocs_cache);
+		r_str_constpool_fini (&mo->reloc_names);
 	}
 	RVecRBinReloc_fini (&mo->reloc_fixups);
 	free_chained_starts (mo);
@@ -3828,19 +3830,25 @@ static inline ut8 relfrom_wordsize(size_t ws) {
 	return 0;
 }
 
-// only the first section of the given type is taken into account
 static R_OWNED ut64 *index_import_ptrs(struct MACH0_(obj_t) * mo, ut32 stype) {
+	const size_t wordsize = get_word_size (mo);
+	ut64 *ptrs = NULL;
+	ut64 left = mo->nindirectsyms;
 	int i;
-	for (i = 0; i < mo->nsects; i++) {
-		if ((mo->sects[i].flags & SECTION_TYPE) == stype) {
-			ut64 *ptrs = indirectsyms_index_new (mo);
-			if (ptrs) {
-				indirectsyms_index_add (mo, ptrs, i, UT64_MAX);
-			}
-			return ptrs;
+	for (i = 0; i < mo->nsects && left > 0; i++) {
+		if ((mo->sects[i].flags & SECTION_TYPE) != stype) {
+			continue;
 		}
+		if (!ptrs) {
+			ptrs = indirectsyms_index_new (mo);
+			if (!ptrs) {
+				return NULL;
+			}
+		}
+		const ut64 slots = mo->sects[i].size / wordsize;
+		left -= indirectsyms_index_add (mo, ptrs, i, R_MIN (left, slots));
 	}
-	return NULL;
+	return ptrs;
 }
 
 static struct reloc_t *parse_import_ptr(struct MACH0_(obj_t) * mo, const ut64 *lazy_ptrs, const ut64 *nonlazy_ptrs, int jota) {
@@ -3850,14 +3858,21 @@ static struct reloc_t *parse_import_ptr(struct MACH0_(obj_t) * mo, const ut64 *l
 	}
 	const size_t wordsize = get_word_size (mo);
 	const bool lazy = (mo->symtab[idx].n_desc & REFERENCE_TYPE) == REFERENCE_FLAG_UNDEFINED_LAZY;
-	const ut32 stype = lazy? S_LAZY_SYMBOL_POINTERS: S_NON_LAZY_SYMBOL_POINTERS;
+	ut32 stype = lazy? S_LAZY_SYMBOL_POINTERS: S_NON_LAZY_SYMBOL_POINTERS;
 	const ut64 *ptrs = lazy? lazy_ptrs: nonlazy_ptrs;
+	const ut64 *other = lazy? nonlazy_ptrs: lazy_ptrs;
+	// The undefined symbol's reference flag can disagree with the actual pointer section.
+	if ((!ptrs || ptrs[idx] == UT64_MAX) && other && other[idx] != UT64_MAX) {
+		ptrs = other;
+		stype = lazy? S_NON_LAZY_SYMBOL_POINTERS: S_LAZY_SYMBOL_POINTERS;
+	}
 
 	int type = relfrom_wordsize (wordsize);
 	if (!type || !ptrs) {
 		return NULL;
 	}
 	struct reloc_t *reloc = R_NEW0 (struct reloc_t);
+	reloc->name = "";
 	reloc->addr = 0;
 	reloc->type = type;
 	reloc->offset = 0;
@@ -3968,6 +3983,10 @@ RVecRBinImport *MACH0_(load_imports)(RBinFile *bf, struct MACH0_(obj_t) * bin) {
 	return &bin->imports_cache;
 }
 
+static const char *reloc_name(struct MACH0_(obj_t) *mo, const char *name) {
+	return r_str_get (r_str_constpool_get (&mo->reloc_names, name));
+}
+
 static int reloc_comparator(struct reloc_t *a, struct reloc_t *b) {
 	if (a->addr < b->addr) {
 		return -1;
@@ -4028,7 +4047,7 @@ static void parse_relocation_info(struct MACH0_(obj_t) * mo, RSkipList *relocs, 
 		reloc->external = a_info.r_extern;
 		reloc->pc_relative = a_info.r_pcrel;
 		reloc->size = a_info.r_length;
-		r_str_ncpy (reloc->name, sym_name, sizeof (reloc->name) - 1);
+		reloc->name = reloc_name (mo, sym_name);
 		r_skiplist_insert_autofree (relocs, reloc);
 		free (sym_name);
 	}
@@ -4041,8 +4060,6 @@ static bool walk_bind_chains_callback(void *context, RFixupEventDetails *ed) {
 	struct MACH0_(obj_t) *mo = ed->bin;
 	struct dyld_chained_fixups_header *fh = &mo->fixups_header;
 	ut32 imports_count = fh->imports_count;
-	ut32 fixups_offset = mo->fixups_offset;
-	ut32 fixups_size = mo->fixups_size;
 	ut32 imports_format = fh->imports_format;
 	ut32 import_index = ed->ordinal;
 	ut64 addend = 0;
@@ -4083,10 +4100,8 @@ static bool walk_bind_chains_callback(void *context, RFixupEventDetails *ed) {
 			return false;
 		}
 
-		ut64 symbols_offset = fh->symbols_offset + fixups_offset;
-
-		if (symbols_offset + name_offset + 1 < fixups_offset + fixups_size) {
-			char *name = r_buf_get_string (mo->b, symbols_offset + name_offset);
+		if (name_offset < r_buf_size (ctx->symbols)) {
+			char *name = r_buf_get_string (ctx->symbols, name_offset);
 			if (name) {
 				struct reloc_t *reloc = R_NEW0 (struct reloc_t);
 				reloc->addr = offset_to_vaddr (mo, ed->offset);
@@ -4095,7 +4110,7 @@ static bool walk_bind_chains_callback(void *context, RFixupEventDetails *ed) {
 				reloc->type = R_BIN_RELOC_64;
 				reloc->size = 8;
 				reloc->addend = addend;
-				r_str_ncpy (reloc->name, name, sizeof (reloc->name) - 1);
+				reloc->name = reloc_name (mo, name);
 				r_skiplist_insert_autofree (ctx->relocs, reloc);
 				free (name);
 			} else if (mo->verbose) {
@@ -4120,7 +4135,7 @@ static void walk_bind_chains(struct MACH0_(obj_t) * mo, RSkipList *relocs) {
 	ut32 imports_count = fh->imports_count;
 	ut32 fixups_offset = mo->fixups_offset;
 	ut32 imports_offset = fh->imports_offset;
-	if (!imports_count || !imports_offset) {
+	if (!imports_count || !imports_offset || fh->symbols_offset >= mo->fixups_size) {
 		return;
 	}
 	if (fh->symbols_format != 0) {
@@ -4148,10 +4163,15 @@ static void walk_bind_chains(struct MACH0_(obj_t) * mo, RSkipList *relocs) {
 	}
 
 	RWalkBindChainsContext ctx;
+	ctx.symbols = r_buf_new_slice (mo->b, (ut64)fixups_offset + fh->symbols_offset, mo->fixups_size - fh->symbols_offset);
+	if (!ctx.symbols) {
+		goto beach;
+	}
 	ctx.imports = imports;
 	ctx.relocs = relocs;
 
 	MACH0_(iterate_chained_fixups) (mo, 0, UT64_MAX, R_FIXUP_EVENT_MASK_BIND_ALL, &walk_bind_chains_callback, &ctx);
+	r_unref (ctx.symbols);
 
 beach:
 	free (imports);
@@ -4282,9 +4302,7 @@ static void insert_bind_reloc(struct MACH0_(obj_t) * mo, RVecRelocRef *threaded_
 	reloc->ntype = op;
 	reloc->ord = state->sym_ord;
 	reloc->type = rel_type;
-	if (state->sym_name) {
-		r_str_ncpy (reloc->name, state->sym_name, sizeof (reloc->name));
-	}
+	reloc->name = reloc_name (mo, state->sym_name);
 	if (threaded_binds) {
 		struct reloc_t **slot = RVecRelocRef_at (threaded_binds, state->sym_ord);
 		if (slot) {
@@ -4662,6 +4680,9 @@ const RSkipList *R_UNOWNED MACH0_(load_relocs)(struct MACH0_(obj_t) * mo) {
 
 	if (mo->relocs_loaded) {
 		return mo->relocs_cache;
+	}
+	if (!r_str_constpool_init (&mo->reloc_names)) {
+		return NULL;
 	}
 	mo->relocs_loaded = true;
 	mo->relocs_cache = r_skiplist_new ((RListFree)free, (RListComparator)reloc_comparator);

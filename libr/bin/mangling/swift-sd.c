@@ -1171,7 +1171,6 @@ static const char *swift_stdtype(char c) {
 	switch (c) {
 	case 'a': return "Swift.Array";
 	case 'b': return "Swift.Bool";
-	case 'c': return "Swift.UnicodeScalar";
 	case 'D': return "Swift.Dictionary";
 	case 'd': return "Swift.Double";
 	case 'f': return "Swift.Float";
@@ -1302,8 +1301,21 @@ static void swift_build_function(TypeStack *ts, const char *conv, bool athrows, 
 // symbolic references (control bytes 0x01-0x1f) are resolved through the
 // given callback, so this works for any container format (mach-o, elf, ...)
 R_API char *r_bin_demangle_swift_typeref(const ut8 *p, int len, ut64 va, RBinSwiftResolver resolver, void *user) {
+	// Imported nominal descriptors can use word substitutions within the type name.
+	if (!resolver && len > 0 && isdigit (*p)) {
+		Sdm d = { .s = (const char *)p, .len = len };
+		char *type = NULL;
+		if (sdm_parse (&d) && d.nstack == 1 && d.stack[0]->kind == K_Type) {
+			type = sdm_print_global (d.stack[0], true);
+		}
+		sdm_free (&d);
+		if (type) {
+			return type;
+		}
+	}
 	TypeStack ts = { {0} };
 	bool athrows = false, aasync = false;
+	char *actor = NULL;
 	int i = 0;
 	while (i < len) {
 		const ut8 b = p[i];
@@ -1380,6 +1392,19 @@ R_API char *r_bin_demangle_swift_typeref(const ut8 *p, int len, ut64 va, RBinSwi
 				i = len;
 				break;
 			}
+			if (p[i + 1] == 'c') {
+				const SdmStdType *st = sdm_stdtypes_concurrency;
+				if (i + 2 >= len) {
+					i = len;
+					break;
+				}
+				while (st->c && st->c != p[i + 2]) {
+					st++;
+				}
+				tpush (&ts, st->name? r_str_newf ("Swift.%s", st->name): strdup ("?"), 0);
+				i += 3;
+				break;
+			}
 			if (p[i + 1] == 'g') {
 				char *t = tpop (&ts);
 				// optional function types need wrapping parens
@@ -1396,6 +1421,11 @@ R_API char *r_bin_demangle_swift_typeref(const ut8 *p, int len, ut64 va, RBinSwi
 			i++;
 			break;
 		case '_':
+			// A one-protocol existential keeps the type already on the stack.
+			if (i + 1 < len && p[i + 1] == 'p' && ts.n > 0 && !(ts.mark[ts.n - 1] & TS_LIST)) {
+				i += 2;
+				break;
+			}
 			if (ts.n > 0) {
 				ts.mark[ts.n - 1] |= TS_FIRST;
 			}
@@ -1426,7 +1456,8 @@ R_API char *r_bin_demangle_swift_typeref(const ut8 *p, int len, ut64 va, RBinSwi
 			i += 2;
 			break;
 		case 'c':
-			swift_build_function (&ts, "", athrows, aasync);
+			swift_build_function (&ts, actor? actor: "", athrows, aasync);
+			R_FREE (actor);
 			athrows = aasync = false;
 			i++;
 			break;
@@ -1437,6 +1468,11 @@ R_API char *r_bin_demangle_swift_typeref(const ut8 *p, int len, ut64 va, RBinSwi
 		case 'Y':
 			if (i + 1 < len && p[i + 1] == 'a') {
 				aasync = true;
+			} else if (i + 1 < len && p[i + 1] == 'c') {
+				char *name = tpop (&ts);
+				free (actor);
+				actor = name? r_str_newf ("@%s ", name): NULL;
+				free (name);
 			}
 			i += 2;
 			break;
@@ -1474,6 +1510,7 @@ R_API char *r_bin_demangle_swift_typeref(const ut8 *p, int len, ut64 va, RBinSwi
 			break;
 		}
 	}
+	free (actor);
 	char *res = NULL;
 	while (ts.n > 0) {
 		char *t = tpop (&ts);
@@ -1617,6 +1654,21 @@ static const char *swift_effects(const char *s, const char *lim, bool *async) {
 	return s? k: NULL;
 }
 
+// Resume partials receive the task context and the awaited result.
+static bool swift_resume_partial(const char *s, size_t n) {
+	if (r_str_endswith (s, "Tm")) {
+		n -= 2;
+	}
+	if (!n || s[n - 1] != '_') {
+		return false;
+	}
+	n--;
+	while (n && isdigit ((ut8)s[n - 1])) {
+		n--;
+	}
+	return n > 2 && s[n - 2] == 'T' && (s[n - 1] == 'Q' || s[n - 1] == 'Y');
+}
+
 // which of the swiftself and swifterror registers a linkage name says are live
 R_API int r_bin_demangle_swift_roles(const char *name) {
 	R_RETURN_VAL_IF_FAIL (name, 0);
@@ -1636,6 +1688,9 @@ R_API int r_bin_demangle_swift_roles(const char *name) {
 	}
 	const char *s = name + 2;
 	size_t n = strlen (s);
+	if (swift_resume_partial (s, n)) {
+		return 0;
+	}
 	const bool witness = r_str_endswith (s, "TA") || r_str_endswith (s, "TW") || r_str_endswith (s, "Tj");
 	n -= witness? 2: 0;
 	const bool is_static = n > 0 && s[n - 1] == 'Z';
@@ -1653,7 +1708,7 @@ R_API int r_bin_demangle_swift_roles(const char *name) {
 		init = true;
 	} else if (!(strchr ("vi", end[-2]) && strchr ("gsMrWw", end[-1]))
 			&& !(end[-2] == 'f' && strchr ("DdEe", end[-1]))) {
-		// closures, specializations, thunks, resume partials: usage decides
+		// closures, specializations, thunks: usage decides
 		return R_BIN_SWIFT_ROLE_ANY;
 	}
 	bool async = false;
