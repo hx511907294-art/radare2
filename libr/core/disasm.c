@@ -3814,7 +3814,8 @@ static void ds_print_offset(RDisasmState *ds) {
 	ut64 at = ds->vat;
 
 	bool hasCustomColor = false;
-	RFlagItem *f = ds->show_flag_in_offset? r_flag_get_at (core->flags, at, true): NULL;
+	// Match the indexed address before evaluating flag aliases.
+	RFlagItem *f = ds->show_flag_in_offset? r_flag_get_at (core->flags, at, false): NULL;
 	const char *fcolor = NULL;
 	if (f && ds->show_flag_in_offset && f->addr == at) {
 		ds_newline (ds);
@@ -4399,7 +4400,7 @@ static void ds_print_bytes(RDisasmState *ds) {
 		} else if (ds->show_bytes_ascii) {
 			int i;
 			const int bb = nb / 2;
-			const int chrlen = R_MIN (ds->oplen, bb);
+			const int chrlen = R_MAX (R_MIN (ds->oplen, bb), 0);
 			const int padlen = bb - chrlen;
 			for (i = 0; i < padlen; i++) {
 				pad[i] = ' ';

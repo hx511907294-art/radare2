@@ -7,6 +7,7 @@
 #include "print_priv.h"
 
 #define DFLT_ROWS 16
+#define MAX_ROWS 0x1000000
 
 static const char hex[16] = "0123456789ABCDEF";
 
@@ -2286,41 +2287,31 @@ R_API void r_print_zoom_buf(RPrint *p, RPrintZoomCallback cb, void *user, ut64 f
 		len = 1;
 	}
 
-	if (p->priv.zoom_mode == p->zoom->mode && from == p->zoom->from && to == p->zoom->to && size == p->zoom->size) {
-		// get from cache
-		bufz = p->zoom->buf;
-		size = p->zoom->size;
-	} else {
-		p->priv.zoom_mode = p->zoom->mode;
-		bufz = (ut8 *) calloc (1, len);
-		if (!bufz) {
-			return;
-		}
-		bufz2 = (ut8 *) calloc (1, size);
-		if (!bufz2) {
-			free (bufz);
-			return;
-		}
-
-		// TODO: memoize blocks or gtfo
-		for (i = 0; i < len; i++) {
-			if (p->consb.cons->context->breaked) {
-				break;
-			}
-			if (p->iob.read_at (p->iob.io, from + j, bufz2, size) != size) {
-				break;
-			}
-			bufz[i] = cb (user, p->zoom->mode, from + j, bufz2, size);
-			j += size;
-		}
-		free (bufz2);
-		// memoize
-		free (p->zoom->buf);
-		p->zoom->buf = bufz;
-		p->zoom->from = from;
-		p->zoom->to = to;
-		p->zoom->size = len; // size;
+	bufz = (ut8 *) calloc (1, len);
+	if (!bufz) {
+		return;
 	}
+	bufz2 = (ut8 *) calloc (1, size);
+	if (!bufz2) {
+		free (bufz);
+		return;
+	}
+	for (i = 0; i < len; i++) {
+		if (p->consb.cons->context->breaked) {
+			break;
+		}
+		if (p->iob.read_at (p->iob.io, from + j, bufz2, size) != size) {
+			break;
+		}
+		bufz[i] = cb (user, p->zoom->mode, from + j, bufz2, size);
+		j += size;
+	}
+	free (bufz2);
+	free (p->zoom->buf);
+	p->zoom->buf = bufz;
+	p->zoom->from = from;
+	p->zoom->to = to;
+	p->zoom->size = len;
 }
 
 R_API void r_print_zoom(RPrint *p, RPrintZoomCallback cb, void *user, ut64 from, ut64 to, int len, int maxlen) {
@@ -2983,24 +2974,22 @@ R_API void r_print_set_rowoff(RPrint *p, int i, ut32 offset, bool overwrite) {
 	if (!overwrite) {
 		return;
 	}
-	if (i < 0) {
+	// pD counts bytes, so the row index can be as large as a meta item
+	if (i < 0 || i >= MAX_ROWS) {
 		return;
 	}
-	if (!p->row_offsets || !p->row_offsets_sz) {
-		p->row_offsets_sz = R_MAX (i + 1, DFLT_ROWS);
-		p->row_offsets = R_NEWS (ut32, p->row_offsets_sz);
-	}
-	if (i >= p->row_offsets_sz) {
-		p->row_offsets_sz *= 2;
-		//XXX dangerous
-		while (i >= p->row_offsets_sz) {
-			p->row_offsets_sz *= 2;
+	if (!p->row_offsets || i >= p->row_offsets_sz) {
+		// grow in a local so the capacity cannot overflow below MAX_ROWS
+		int new_sz = (p->row_offsets && p->row_offsets_sz > 0)? p->row_offsets_sz: R_MAX (i + 1, DFLT_ROWS);
+		while (i >= new_sz) {
+			new_sz = R_MIN (new_sz * 2, MAX_ROWS);
 		}
-		size_t new_size = sizeof (ut32) * p->row_offsets_sz;
-		void *row_offsets = realloc (p->row_offsets, new_size);
-		if (row_offsets) {
-			p->row_offsets = row_offsets;
+		ut32 *row_offsets = r_array_resize (p->row_offsets, new_sz, sizeof (ut32));
+		if (!row_offsets) {
+			return;
 		}
+		p->row_offsets = row_offsets;
+		p->row_offsets_sz = new_sz;
 	}
 	p->row_offsets[i] = offset;
 }
