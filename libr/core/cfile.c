@@ -117,6 +117,39 @@ static void load_gp_ppc(RCore *core) {
 	}
 }
 
+static void load_gp_m68k(RCore *core) {
+	RBinObject *bo = r_bin_cur_object (core->bin);
+	if (!core->io->va || !bo || !bo->plugin || strcmp (bo->plugin->meta.name, "hunk") || !bo->relocs || !bo->entries) {
+		return;
+	}
+	const RBinAddr *entry = r_list_first (bo->entries);
+	if (!entry) {
+		return;
+	}
+	RAnalOp *op = r_core_anal_op (core, entry->vaddr + bo->baddr_shift, R_ARCH_OP_MASK_BASIC);
+	if (!op) {
+		return;
+	}
+	ut64 addr = op->type == R_ANAL_OP_TYPE_CALL? op->jump: op->addr;
+	r_anal_op_free (op);
+	// Amiga small-data startup calls a helper containing LEA data+$7ffe,A4 followed by RTS.
+	ut8 buf[8];
+	if (!r_io_read_at (core->io, addr, buf, sizeof (buf)) || r_read_be16 (buf) != 0x49f9 || r_read_be16 (buf + 6) != 0x4e75) {
+		return;
+	}
+	RBinReloc *reloc = r_core_getreloc (core, addr + 2, 1);
+	if (!reloc || reloc->type != R_BIN_RELOC_32) {
+		return;
+	}
+	ut64 base = (ut32)(reloc->addend - 0x7ffe) + bo->baddr_shift;
+	RBinSection *section = r_bin_get_section_at (bo, base, true);
+	if (section && section->is_data && base == section->vaddr + bo->baddr_shift) {
+		ut32 gp = base + 0x7ffe;
+		r_config_set_i (core->config, "anal.gp", gp);
+		r_reg_setv (core->anal->reg, "a4", gp);
+	}
+}
+
 // R2R db/cmd/cmd_eval
 static void load_gp(RCore *core) {
 	RArchConfig *cfg = core->rasm->config;
@@ -125,6 +158,8 @@ static void load_gp(RCore *core) {
 	}
 	if (r_str_startswith (cfg->arch, "mips")) {
 		load_gp_mips (core);
+	} else if (!strcmp (cfg->arch, "m68k")) {
+		load_gp_m68k (core);
 	} else if (r_str_startswith (cfg->arch, "ppc")
 			&& (cfg->bits == 64 || cfg->bits == 32)
 			&& R_ARCH_CONFIG_IS_BIG_ENDIAN (cfg)) {
@@ -560,6 +595,8 @@ static int r_core_file_load_for_io_plugin(RCore *r, ut64 baseaddr, ut64 loadaddr
 repeat:
 	r_bin_file_options_init (&opt, fd, baseaddr, loadaddr, r->bin->options.rawstr);
 	if (!r_bin_open_io (r->bin, &opt)) {
+		// A failed probe can leave a different descriptor's binfile selected.
+		r_bin_file_set_cur_binfile (r->bin, NULL);
 		R_CRITICAL_LEAVE (r);
 		return fd;
 	}
@@ -968,6 +1005,7 @@ R_API bool r_core_bin_load(RCore *r, const char *filenameuri, ut64 baddr) {
 	R_CRITICAL_LEAVE (r);
 	RIODesc *odesc = r->io->desc;
 	bool mustclose = false;
+	int raw_fd = -1;
 	const int odesc_fd = odesc? odesc->fd: -1;
 	if (desc && is_io_load) {
 		int desc_fd = desc->fd;
@@ -983,6 +1021,9 @@ R_API bool r_core_bin_load(RCore *r, const char *filenameuri, ut64 baddr) {
 				}
 			}
 			desc_fd = r_core_file_load_for_io_plugin (r, baddr, 0LL);
+			if (!r_bin_cur (r->bin)) {
+				raw_fd = desc_fd;
+			}
 			desc = r->io->desc;
 		}
 		r_io_use_fd (r->io, desc_fd);
@@ -1067,6 +1108,11 @@ R_API bool r_core_bin_load(RCore *r, const char *filenameuri, ut64 baddr) {
 		}
 	} else {
 		bool basemap = r_config_get_b (r->config, "io.basemap");
+		if (!basemap && desc && desc->fd == raw_fd) {
+			RList *maps = r_io_map_get_by_fd (r->io, raw_fd);
+			basemap = r_list_empty (maps);
+			r_list_free (maps);
+		}
 		if (desc && basemap) {
 			r_io_map_add (r->io, desc->fd, desc->perm, 0, laddr, r_io_desc_size (desc));
 		}

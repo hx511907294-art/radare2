@@ -1398,14 +1398,35 @@ static ut64 faddr(RCore *core, ut64 addr, bool *nr) {
 	return addr;
 }
 
-static bool has_function_signature(RAnalFunction *fcn) {
-	Sdb *db = fcn->anal->sdb_types;
-	char *name = r_type_func_key (db, fcn->name);
-	if (!name) {
-		name = r_type_link_at (db, fcn->addr);
+static char *function_signature_key(RAnalFunction *fcn, bool keep_recovered) {
+	RAnal *anal = fcn->anal;
+	Sdb *db = anal->sdb_types;
+	char *name = r_type_link_at (db, fcn->addr);
+	if (name && r_type_kind (db, name) == R_TYPE_FUNCTION) {
+		return name;
 	}
-	const char *linked = name? name: sdb_const_getf (db, NULL, "fcnlink.%08" PFMT64x, fcn->addr);
-	const bool declared = linked && r_type_func_prototype_exist (db, linked);
+	free (name);
+	const char *linked = sdb_const_getf (db, NULL, "fcnlink.%08" PFMT64x, fcn->addr);
+	if (linked && r_type_kind (db, linked) == R_TYPE_FUNCTION) {
+		return strdup (linked);
+	}
+	RFlagItem *flag = r_flag_get_by_spaces (anal->flb.f, false, fcn->addr, R_FLAGS_FS_IMPORTS, NULL);
+	if (flag && flag->name) {
+		name = r_type_func_key (db, flag->name);
+		if (name) {
+			return name;
+		}
+	}
+	// Keep an undecorated function's own rows separate from a fuzzy match such as __foo -> foo.
+	if (keep_recovered && !strchr (fcn->name, '.') && sdb_const_getf (db, NULL, "func.%s.args", fcn->name)) {
+		return strdup (fcn->name);
+	}
+	return r_type_func_key (db, fcn->name);
+}
+
+static bool has_function_signature(RAnalFunction *fcn) {
+	char *name = function_signature_key (fcn, false);
+	const bool declared = name && r_type_func_prototype_exist (fcn->anal->sdb_types, name);
 	free (name);
 	return declared;
 }
@@ -4936,10 +4957,8 @@ static Sdb *__core_cmd_anal_fcn_stats(RCore *core, const char *input) {
 	R_VEC_FOREACH (&fcn->bbs, iter) {
 		bb = *iter;
 		int i;
-		__updateStats (core, db, bb->addr, statsMode);
-		for (i = 0; i < bb->op_pos_size; i++) {
-			ut16 op_pos = bb->op_pos[i];
-			__updateStats (core, db, bb->addr + op_pos, statsMode);
+		for (i = 0; i < bb->ninstr; i++) {
+			__updateStats (core, db, r_anal_block_ninstr (bb, i), statsMode);
 		}
 	}
 	if (silentMode) {
@@ -5268,26 +5287,33 @@ static void cmd_afbo(RCore *core, const char *input) {
 	}
 }
 
+static const char *signature_arg_location(RAnalFunction *fcn, const char *name, int index, int argc, bool recovered) {
+	RAnal *anal = fcn->anal;
+	const RAnalVar *var = recovered? r_anal_function_get_var_byname (fcn, name): NULL;
+	if (var && var->isarg && var->kind == R_ANAL_VAR_KIND_REG && var->regname) {
+		return var->regname;
+	}
+	const char *cc = r_anal_function_cc (fcn);
+	if (cc && r_anal_cc_exist (anal, cc)) {
+		const char *loc = index < R_ANAL_CC_MAXARG? r_anal_cc_argloc (anal, cc, index, 0, argc): NULL;
+		// A partial default CC may omit aliases from the register profile (STM8 A2).
+		// An explicit stack location or a custom CC always takes precedence.
+		if (loc || !r_str_eq (cc, r_anal_cc_default (anal))) {
+			return loc;
+		}
+	}
+	return index <= R_REG_ALIAS_A9 - R_REG_ALIAS_A0? r_reg_alias_getname (anal->reg, R_REG_ALIAS_A0 + index): NULL;
+}
+
 R_API char *fcnshowr(RAnalFunction *function) {
 	RAnal *a = function->anal;
-	// PJ *pj = a->coreb.pjWithEncoding (a->coreb.core);
-	const char *realname = NULL, *import_substring = NULL;
+	char *key = function_signature_key (function, true);
+	const char *realname = key? key: function->name;
 	RStrBuf *sb = r_strbuf_new ("");
-
-	RFlagItem *flag = a->flag_get (a->flb.f, false, function->addr);
-	// Can't access R_FLAGS_FS_IMPORTS, since it is defined in r_core.h
-	if (flag && flag->space && !strcmp (flag->space->name, "imports")) {
-		// Get substring after last dot
-		import_substring = r_str_rchr (function->name, NULL, '.');
-		if (import_substring) {
-			realname = import_substring + 1;
-		}
-	} else {
-		realname = function->name;
-	}
 
 	const char *argc_str = sdb_const_getf (a->sdb_types, NULL, "func.%s.args", realname);
 	const int argc = argc_str? atoi (argc_str): 0;
+	const bool recovered = !strcmp (realname, function->name) && !sdb_const_getf (a->sdb_types, NULL, "func.%s.ret", realname);
 
 	const bool no_return = r_anal_noreturn_at_addr (a, function->addr);
 	if (no_return) {
@@ -5304,11 +5330,16 @@ R_API char *fcnshowr(RAnalFunction *function) {
 			continue;
 		}
 		if (argname) {
-			const char *cc_arg = r_reg_alias_getname (a->reg, R_REG_ALIAS_A0 + i);
-			r_strbuf_appendf (sb, "afvr %s %s %s\n", cc_arg, argname, type);
+			const char *loc = signature_arg_location (function, argname, i, argc, recovered);
+			RRegItem *reg = loc && *loc != '^'? r_reg_get (a->reg, loc, -1): NULL;
+			if (reg) {
+				r_strbuf_appendf (sb, "afvr %s %s %s\n", reg->name, argname, type);
+				r_unref (reg);
+			}
 		}
 		free (type);
 	}
+	free (key);
 	return r_strbuf_drain (sb);
 }
 
@@ -5329,24 +5360,13 @@ static void cmd_afsr(RCore *core, const char *input) {
 static void printfcnjson(RCore *core, RAnalFunction *fcn) {
 	RAnal *a = fcn->anal;
 	PJ *pj = a->coreb.pjWithEncoding (core);
-	const char *realname = NULL, *import_substring = NULL;
+	char *key = function_signature_key (fcn, true);
+	const char *realname = key? key: fcn->name;
 
-	RFlagItem *flag = a->flag_get (a->flb.f, false, fcn->addr);
-	// Can't access R_FLAGS_FS_IMPORTS, since it is defined in r_core.h
-	if (flag && flag->space && !strcmp (flag->space->name, "imports")) {
-		// Get substring after last dot
-		import_substring = r_str_rchr (fcn->name, NULL, '.');
-		if (import_substring) {
-			realname = import_substring + 1;
-		}
-	} else {
-		realname = fcn->name;
-	}
-
-	unsigned int i;
+	int i;
 	const char *ret_type = sdb_const_getf (a->sdb_types, NULL, "func.%s.ret", realname);
 	const char *argc_str = sdb_const_getf (a->sdb_types, NULL, "func.%s.args", realname);
-	const bool recovered = !ret_type && realname == fcn->name;
+	const bool recovered = !ret_type && !strcmp (realname, fcn->name);
 
 	int argc = argc_str? atoi (argc_str): 0;
 
@@ -5376,14 +5396,7 @@ static void printfcnjson(RCore *core, RAnalFunction *fcn) {
 		if (argname) {
 			pj_ks (pj, "name", argname);
 			pj_ks (pj, "type", arg_i);
-			const RAnalVar *var = recovered? r_anal_function_get_var_byname (fcn, argname): NULL;
-			const char *rn = var && var->isarg && var->kind == R_ANAL_VAR_KIND_REG? var->regname: NULL;
-			if (!rn && fcncc) {
-				rn = r_anal_cc_argloc (a, fcncc, i, 0, -1);
-			}
-			if (!rn) {
-				rn = r_reg_alias_getname (a->reg, R_REG_ALIAS_A0 + i);
-			}
+			const char *rn = signature_arg_location (fcn, argname, i, argc, recovered);
 			if (rn) {
 				pj_ks (pj, "cc", rn);
 			}
@@ -5391,6 +5404,7 @@ static void printfcnjson(RCore *core, RAnalFunction *fcn) {
 		free (arg_i);
 		pj_end (pj);
 	}
+	free (key);
 	pj_end (pj);
 	pj_end (pj);
 	char *s = pj_drain (pj);
@@ -6729,7 +6743,7 @@ static int cmd_af(RCore *core, const char *input) {
 				PJ *pj = r_core_pj_new (core);
 				pj_o (pj);
 				if (fcn) {
-					pj_ki (pj, "address", fcn->addr);
+					pj_kn (pj, "address", fcn->addr);
 				}
 				pj_end (pj);
 				r_cons_println (core->cons, pj_string (pj));
@@ -11385,7 +11399,7 @@ static void _anal_calls(RCore *core, ut64 addr, ut64 addr_end, bool printCommand
 			if (op.size < 1) {
 				op.size = minop;
 			}
-			if (valid && op.type == R_ANAL_OP_TYPE_CALL) {
+			if (valid && op.type == R_ANAL_OP_TYPE_CALL && !r_meta_get_in (core->anal, addr, R_META_TYPE_STRING)) {
 				bool isValidCall = true;
 				if (importsOnly) {
 					RFlagItem *f = r_flag_get_in (core->flags, op.jump);
@@ -16052,7 +16066,10 @@ static void cmd_aaa(RCore *core, const char *input) {
 		} else {
 			R_LOG_INFO ("Use -AA or aaaa to perform additional experimental analysis");
 		}
-		if (!r_str_startswith (asm_arch, "x86") && !r_str_startswith (asm_arch, "hex")) {
+		// Hunk data pointers are recorded by the loader. Scanning code treats branch displacements as pointers.
+		RBinObject *bo = core->io->va? r_bin_cur_object (core->bin): NULL;
+		const bool hunk_relocs = bo && bo->relocs && bo->plugin && !strcmp (bo->plugin->meta.name, "hunk");
+		if (!hunk_relocs && !r_str_startswith (asm_arch, "x86") && !r_str_startswith (asm_arch, "hex")) {
 			logline (core, 99, "Finding xrefs in noncode sections (e anal.in=io.maps.x; aav)");
 			int isvm = r_arch_info (core->anal->arch, R_ARCH_INFO_ISVM) == R_ARCH_INFO_ISVM;
 			if (!isvm) {

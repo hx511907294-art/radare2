@@ -236,6 +236,10 @@ static void string_scan_range(const RBinStringScanOptions *options, const ut64 f
 	if (R_STR_ISNOTEMPTY (charset) && strcmp (charset, "none") && bin->mb.muta) {
 		// Decode the buffer using the specified charset
 		RMutaSession *ms = bin->mb.muta_use (bin->mb.muta, charset);
+		if (ms && ms->h->type != R_MUTA_TYPE_CHARSET) {
+			bin->mb.muta_session_free (ms);
+			ms = NULL;
+		}
 		if (ms) {
 			ms->dir = R_MUTA_OP_DECRYPT;
 			r_muta_session_update (ms, buf, len);
@@ -555,8 +559,8 @@ static void get_strings_range(RBinStringScanOptions *options, ut64 from, ut64 to
 		return;
 	}
 	RCoreBind *cb = &bin->iob.io->coreb;
-	if (cb->cfgGet && cb->cfgGetI) {
-		if (!cb->cfgGet (cb->core, "cfg.debug")) {
+	if (cb->cfgGetB && cb->cfgGetI) {
+		if (!cb->cfgGetB (cb->core, "cfg.debug")) {
 			if (!to || to > r_buf_size (bf->buf)) {
 				to = r_buf_size (bf->buf);
 			}
@@ -1247,15 +1251,17 @@ R_IPI RVecRBinString *r_bin_file_get_strings(RBinFile *bf, int min, int raw, RSt
 		R_VEC_FOREACH (&bo->sections_vec, section) {
 			if (is_data_section (bf, section)) {
 				ut64 offset = r_bin_file_get_buffer_offset (bf, section->paddr);
-				if (offset > buffer_size || section->size > buffer_size - offset) {
+				if (offset >= buffer_size) {
 					continue;
 				}
-				if (section->size > budget) {
+				// truncated files can declare sections bigger than the remaining bytes
+				const ut64 size = R_MIN (section->size, buffer_size - offset);
+				if (size > budget) {
 					R_LOG_WARN ("Data sections overlap, skipping strings from %s", r_str_get (section->name));
 					break;
 				}
-				budget -= section->size;
-				get_strings_range (&options, offset, offset + section->size, section);
+				budget -= size;
+				get_strings_range (&options, offset, offset + size, section);
 			}
 		}
 	} else {
@@ -1620,10 +1626,17 @@ R_API RBinFile *r_bin_file_open(RBin *bin, const char *file, RBinFileOptions *op
 
 // TODO Improve this API
 R_API void r_bin_file_merge(RBinFile *dst, RBinFile *src) {
+	R_RETURN_IF_FAIL (dst && src);
+	if (dst == src) {
+		return;
+	}
 	// merge imports
 	// merge dbginfo
 	sdb_merge (dst->bo->kv, src->bo->kv);
 	sdb_merge (dst->sdb_info, src->sdb_info);
+	// move the addrline store, src stays open and needs a working one
+	addrline_store_fini (&dst->addrline);
 	dst->addrline = src->addrline;
 	memset (&src->addrline, 0, sizeof (src->addrline));
+	addrline_store_init (&src->addrline);
 }

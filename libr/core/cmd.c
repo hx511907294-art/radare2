@@ -1845,11 +1845,11 @@ static int cmd_j(void *data, const char *input) { // "j"
 		pj_o (pj);
 		pj_ks (pj, "command", input + 1);
 		pj_ks (pj, "output", s);
-		pj_ki (pj, "offset", core->addr);
+		pj_kn (pj, "offset", core->addr);
 		pj_ki (pj, "blocksize", core->blocksize);
 		pj_ks (pj, "log", ""); // TODO: use r_log api here
-		pj_ki (pj, "rc", core->rc); // XXX always 0?
-		pj_ki (pj, "value", core->num->value);
+		pj_kn (pj, "rc", core->rc); // XXX always 0?
+		pj_kn (pj, "value", core->num->value);
 		pj_end (pj);
 		free (s);
 		s = pj_drain (pj);
@@ -3361,14 +3361,6 @@ static int cmd_system(void *data, const char *input) {
 			}
 		}
 		break;
-	case '.': // "!."
-		{
-			char *history_file = r_xdg_cachedir ("history");
-			R_LOG_INFO ("History saved to %s", history_file);
-			r_line_hist_save (core->cons->line, history_file);
-			free (history_file);
-		}
-		break;
 	case '!': // "!!"
 		if (input[1] == '!') { // !!! & !!!-
 			cmd_autocomplete (core, input + 2);
@@ -3423,6 +3415,15 @@ static int cmd_system(void *data, const char *input) {
 			free (cmd);
 		}
 		break;
+	case '.': // "!."
+		if (!input[1]) {
+			char *history_file = r_xdg_cachedir ("history");
+			R_LOG_INFO ("History saved to %s", history_file);
+			r_line_hist_save (core->cons->line, history_file);
+			free (history_file);
+			break;
+		}
+		// fallthrough
 	default:
 		n = atoi (input);
 		if (*input == '0' || n > 0) {

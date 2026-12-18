@@ -1723,7 +1723,7 @@ static char *core_anal_graph_label(RCore *core, RAnalBlock *bb, int opts, HtUP *
 		if (truncated) {
 			bbsize = graph_bb_maxsize;
 		}
-		const bool scrColor = r_config_get (core->config, "scr.color");
+		const int scrColor = r_config_get_i (core->config, "scr.color");
 		const bool scrUtf8 = r_config_get_b (core->config, "scr.utf8");
 		r_config_set_i (core->config, "scr.color", COLOR_MODE_DISABLED);
 		r_config_set_b (core->config, "scr.utf8", false);
@@ -5315,6 +5315,10 @@ static bool found_xref(const XrefSearchCtx *ctx, ut64 at, ut64 xref_to, RAnalRef
 		if (!r_io_is_valid_offset (core->io, xref_to, 0)) {
 			return false;
 		}
+	}
+	// A linear scan can land inside a string without visiting its first byte.
+	if ((rt == R_ANAL_REF_TYPE_CALL || rt == R_ANAL_REF_TYPE_CODE) && r_meta_get_in (core->anal, at, R_META_TYPE_STRING)) {
+		return false;
 	}
 	if (!ctx->rad) {
 		if (ctx->cfg_anal_strings && R_ANAL_REF_TYPE_MASK (type) == R_ANAL_REF_TYPE_DATA) {
